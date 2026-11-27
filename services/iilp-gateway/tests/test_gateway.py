@@ -1,4 +1,8 @@
-import importlib
+import hashlib
+import hmac
+import json
+import secrets
+import time
 from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
@@ -12,6 +16,23 @@ def setup_client(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
     gateway.init_db()
     return TestClient(gateway.app)
+
+
+def signed_post(client, token, message, nonce=None, timestamp=None, signature_override=None):
+    raw = json.dumps(message, separators=(",", ":")).encode()
+    timestamp = str(int(time.time()) if timestamp is None else timestamp)
+    nonce = nonce or secrets.token_urlsafe(18)
+    canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+    signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
+    if signature_override is not None:
+        signature = signature_override
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-IILP-Timestamp": timestamp,
+        "X-IILP-Nonce": nonce,
+        "X-IILP-Signature": signature,
+    }
+    return client.post("/api/iilp/v1/partner/messages", content=raw, headers=headers)
 
 
 def register(client, partner_id, name):
@@ -39,11 +60,11 @@ def test_partner_message_is_private_and_revocable(tmp_path, monkeypatch):
     headers_a = {"Authorization": f"Bearer {token_a}"}
     headers_b = {"Authorization": f"Bearer {token_b}"}
 
-    accepted = client.post("/api/iilp/v1/partner/messages", headers=headers_a, json=message)
+    accepted = signed_post(client, token_a, message)
     assert accepted.status_code == 201
     assert accepted.json()["partner_id"] == "partner-a"
 
-    duplicate = client.post("/api/iilp/v1/partner/messages", headers=headers_a, json=message)
+    duplicate = signed_post(client, token_a, message)
     assert duplicate.status_code == 409
 
     own = client.get("/api/iilp/v1/partner/messages", headers=headers_a)
@@ -71,3 +92,32 @@ def test_health_is_public(tmp_path, monkeypatch):
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+
+def test_signed_request_rejects_missing_invalid_stale_and_replayed_signatures(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-sign", "Signed Partner")
+    message = {
+        "messageId": "message-sign-01",
+        "destination": "infilink-core",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"invoice": "INV-SIGN"},
+    }
+    raw = json.dumps(message, separators=(",", ":")).encode()
+    auth = {"Authorization": f"Bearer {token}"}
+    missing = client.post("/api/iilp/v1/partner/messages", content=raw, headers=auth)
+    assert missing.status_code == 401
+
+    invalid = signed_post(client, token, message, signature_override="0" * 64)
+    assert invalid.status_code == 401
+
+    stale = signed_post(client, token, message, timestamp=int(time.time()) - 10000)
+    assert stale.status_code == 401
+
+    nonce = secrets.token_urlsafe(18)
+    first = signed_post(client, token, message, nonce=nonce)
+    assert first.status_code == 201
+    replay = signed_post(client, token, message, nonce=nonce)
+    assert replay.status_code == 409
