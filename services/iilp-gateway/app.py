@@ -160,7 +160,7 @@ def authenticated_partner(authorization: str | None = Header(default=None)) -> d
     digest = token_digest(raw_token)
     with connect_db() as conn:
         row = conn.execute(
-            "SELECT partner_id, display_name, status FROM partners WHERE token_hash = ?",
+            "SELECT partner_id, display_name, status, rate_limit_per_minute, daily_quota FROM partners WHERE token_hash = ?",
             (digest,),
         ).fetchone()
     if row is None or row["status"] != "active":
