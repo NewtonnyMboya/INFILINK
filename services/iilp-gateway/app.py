@@ -16,14 +16,14 @@ import hmac
 import json
 import os
 import secrets
-import sqlite3
 import time
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
+
+from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, init_db as database_init_db
 
 APP_VERSION = "0.1.0"
 DB_PATH = os.getenv("IILP_DB_PATH", "iilp.sqlite3")
@@ -41,85 +41,12 @@ app = FastAPI(
 )
 
 
-@contextmanager
 def connect_db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    return database_connect_db(DB_PATH)
 
 
 def init_db() -> None:
-    with connect_db() as conn:
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS partners (
-            partner_id TEXT PRIMARY KEY,
-            display_name TEXT NOT NULL,
-            token_hash TEXT NOT NULL,
-            status TEXT NOT NULL CHECK(status IN ('active','revoked')),
-            created_at TEXT NOT NULL,
-            revoked_at TEXT,
-            rate_limit_per_minute INTEGER NOT NULL DEFAULT 60,
-            daily_quota INTEGER NOT NULL DEFAULT 10000
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            partner_id TEXT NOT NULL REFERENCES partners(partner_id),
-            message_id TEXT NOT NULL,
-            destination TEXT NOT NULL,
-            message_type TEXT NOT NULL,
-            timestamp TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            received_at TEXT NOT NULL,
-            UNIQUE(partner_id, message_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_messages_partner_received
-            ON messages(partner_id, received_at DESC);
-        CREATE TABLE IF NOT EXISTS delivery_jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            partner_id TEXT NOT NULL,
-            message_id TEXT NOT NULL,
-            status TEXT NOT NULL CHECK(status IN ('pending','processing','delivered','failed')),
-            attempt_count INTEGER NOT NULL DEFAULT 0,
-            available_at TEXT NOT NULL,
-            last_error TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(partner_id, message_id),
-            FOREIGN KEY(partner_id, message_id) REFERENCES messages(partner_id, message_id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_delivery_jobs_ready
-            ON delivery_jobs(status, available_at, id);
-        CREATE TABLE IF NOT EXISTS request_nonces (
-            partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
-            nonce TEXT NOT NULL,
-            request_timestamp INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            PRIMARY KEY(partner_id, nonce)
-        );
-        CREATE TABLE IF NOT EXISTS audit_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            partner_id TEXT,
-            event_type TEXT NOT NULL,
-            outcome TEXT NOT NULL,
-            detail TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
-        """)
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(partners)")}
-        if "rate_limit_per_minute" not in columns:
-            conn.execute("ALTER TABLE partners ADD COLUMN rate_limit_per_minute INTEGER NOT NULL DEFAULT 60")
-        if "daily_quota" not in columns:
-            conn.execute("ALTER TABLE partners ADD COLUMN daily_quota INTEGER NOT NULL DEFAULT 10000")
+    database_init_db(DB_PATH)
 
 
 @app.on_event("startup")
@@ -208,7 +135,7 @@ def verify_partner_signature(partner, raw, timestamp_header, nonce, signature):
             )
             conn.execute("DELETE FROM request_nonces WHERE request_timestamp < ?",
                          (int(time.time()) - MAX_CLOCK_SKEW_SECONDS * 2,))
-    except sqlite3.IntegrityError:
+    except INTEGRITY_ERRORS:
         raise HTTPException(status_code=409, detail="IILP request nonce has already been used.")
 
 
