@@ -31,6 +31,8 @@ MAX_MESSAGE_BYTES = int(os.getenv("IILP_MAX_MESSAGE_BYTES", "98304"))
 MAX_CLOCK_SKEW_SECONDS = int(os.getenv("IILP_MAX_CLOCK_SKEW_SECONDS", "300"))
 ADMIN_KEY = os.getenv("IILP_ADMIN_KEY", "")
 TOKEN_PEPPER = os.getenv("IILP_TOKEN_PEPPER", "")
+DEFAULT_RATE_LIMIT = int(os.getenv("IILP_RATE_LIMIT_PER_MINUTE", "60"))
+DEFAULT_DAILY_QUOTA = int(os.getenv("IILP_DAILY_MESSAGE_QUOTA", "10000"))
 
 app = FastAPI(
     title="INFILINK IILP Gateway",
@@ -64,7 +66,9 @@ def init_db() -> None:
             token_hash TEXT NOT NULL,
             status TEXT NOT NULL CHECK(status IN ('active','revoked')),
             created_at TEXT NOT NULL,
-            revoked_at TEXT
+            revoked_at TEXT,
+            rate_limit_per_minute INTEGER NOT NULL DEFAULT 60,
+            daily_quota INTEGER NOT NULL DEFAULT 10000
         );
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,7 +90,21 @@ def init_db() -> None:
             created_at TEXT NOT NULL,
             PRIMARY KEY(partner_id, nonce)
         );
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            partner_id TEXT,
+            event_type TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
         """)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(partners)")}
+        if "rate_limit_per_minute" not in columns:
+            conn.execute("ALTER TABLE partners ADD COLUMN rate_limit_per_minute INTEGER NOT NULL DEFAULT 60")
+        if "daily_quota" not in columns:
+            conn.execute("ALTER TABLE partners ADD COLUMN daily_quota INTEGER NOT NULL DEFAULT 10000")
 
 
 @app.on_event("startup")
@@ -100,6 +118,12 @@ def utc_now() -> datetime:
 
 def iso_now() -> str:
     return utc_now().isoformat()
+
+
+def audit_event(partner_id: str | None, event_type: str, outcome: str, detail: str) -> None:
+    with connect_db() as conn:
+        conn.execute("INSERT INTO audit_events(partner_id,event_type,outcome,detail,created_at) VALUES (?,?,?,?,?)",
+                     (partner_id,event_type,outcome,detail[:240],iso_now()))
 
 
 def require_secret_config() -> None:
@@ -177,6 +201,8 @@ class PartnerCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     partner_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
     display_name: str = Field(min_length=2, max_length=120)
+    rate_limit_per_minute: int = Field(default=60, ge=1, le=10000)
+    daily_quota: int = Field(default=10000, ge=1, le=10000000)
 
 
 class MessageEnvelope(BaseModel):
@@ -201,21 +227,38 @@ def create_partner(body: PartnerCreate) -> dict[str, str]:
     try:
         with connect_db() as conn:
             conn.execute(
-                """INSERT INTO partners(partner_id, display_name, token_hash, status, created_at)
-                   VALUES (?, ?, ?, 'active', ?)""",
-                (body.partner_id, body.display_name, token_digest(token), now),
+                """INSERT INTO partners(partner_id,display_name,token_hash,status,created_at,rate_limit_per_minute,daily_quota)
+                   VALUES (?, ?, ?, 'active', ?, ?, ?)""",
+                (body.partner_id,body.display_name,token_digest(token),now,body.rate_limit_per_minute,body.daily_quota),
             )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Partner ID already exists.")
+    audit_event(body.partner_id, "partner.registered", "success", "Partner credentials issued")
     # The plaintext token is returned once and is never stored.
     return {
         "partner_id": body.partner_id,
         "display_name": body.display_name,
         "status": "active",
         "created_at": now,
+        "rate_limit_per_minute": body.rate_limit_per_minute,
+        "daily_quota": body.daily_quota,
         "api_token": token,
         "warning": "Save this token securely; it cannot be retrieved again.",
     }
+
+
+@app.get("/api/iilp/v1/audit", dependencies=[Depends(require_admin)])
+def list_audit_events(limit: int = Query(default=100, ge=1, le=500), partner_id: str | None = Query(default=None, max_length=64)) -> dict[str, list[dict[str, Any]]]:
+    sql = "SELECT id,partner_id,event_type,outcome,detail,created_at FROM audit_events"
+    params: list[Any] = []
+    if partner_id:
+        sql += " WHERE partner_id=?"
+        params.append(partner_id)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    with connect_db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"events": [dict(row) for row in rows]}
 
 
 @app.get("/api/iilp/v1/partners", dependencies=[Depends(require_admin)])
@@ -237,7 +280,9 @@ def revoke_partner(partner_id: str) -> dict[str, str]:
             (iso_now(), partner_id),
         )
     if cur.rowcount == 0:
+        audit_event(partner_id, "partner.revoked", "not_found", "No active partner matched revoke request")
         raise HTTPException(status_code=404, detail="Active partner not found.")
+    audit_event(partner_id, "partner.revoked", "success", "Partner credential revoked")
     return {"partner_id": partner_id, "status": "revoked"}
 
 
@@ -252,7 +297,21 @@ async def submit_message(
     raw = await request.body()
     if len(raw) > MAX_MESSAGE_BYTES:
         raise HTTPException(status_code=413, detail="Message exceeds configured size limit.")
-    verify_partner_signature(partner, raw, x_iilp_timestamp, x_iilp_nonce, x_iilp_signature)
+    try:
+        verify_partner_signature(partner, raw, x_iilp_timestamp, x_iilp_nonce, x_iilp_signature)
+    except HTTPException as exc:
+        audit_event(partner["partner_id"], "message.signature", "rejected", exc.detail)
+        raise
+    with connect_db() as conn:
+        recent = conn.execute("SELECT COUNT(*) n FROM request_nonces WHERE partner_id=? AND request_timestamp>=?", (partner["partner_id"],int(time.time())-60)).fetchone()["n"]
+        today = utc_now().date().isoformat()
+        accepted_today = conn.execute("SELECT COUNT(*) n FROM messages WHERE partner_id=? AND received_at>=?", (partner["partner_id"],today+"T00:00:00+00:00")).fetchone()["n"]
+    if recent > partner.get("rate_limit_per_minute",DEFAULT_RATE_LIMIT):
+        audit_event(partner["partner_id"],"message.rate_limit","rejected","Per-minute partner request limit exceeded")
+        raise HTTPException(status_code=429,detail="Partner request rate limit exceeded.")
+    if accepted_today >= partner.get("daily_quota",DEFAULT_DAILY_QUOTA):
+        audit_event(partner["partner_id"],"message.daily_quota","rejected","Daily partner message quota exceeded")
+        raise HTTPException(status_code=429,detail="Partner daily message quota exceeded.")
     try:
         body = MessageEnvelope.model_validate_json(raw)
     except Exception as exc:
@@ -285,7 +344,9 @@ async def submit_message(
                 ),
             )
     except sqlite3.IntegrityError:
+        audit_event(partner["partner_id"],"message.accepted","duplicate","Duplicate message identifier")
         raise HTTPException(status_code=409, detail="Duplicate messageId for this partner.")
+    audit_event(partner["partner_id"],"message.accepted","success","IILP message accepted")
     return {
         "messageId": body.messageId,
         "partner_id": partner["partner_id"],
