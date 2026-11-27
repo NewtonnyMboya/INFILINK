@@ -1,6 +1,6 @@
 # IILP Gateway service
 
-Executable FastAPI gateway starter with SQLite persistence for local development.
+Executable FastAPI gateway with SQLite local development and PostgreSQL deployment support.
 
 ## Local setup
 
@@ -19,6 +19,18 @@ Run the automated tests with `pytest` from this directory. They cover health, ad
 
 OpenAPI docs are available at `/docs` during local development.
 
+## Database configuration
+
+SQLite remains the default for local development. To use PostgreSQL, install the standard requirements and set `IILP_DATABASE_URL` to a PostgreSQL connection URL held in the deployment secret store:
+
+```bash
+IILP_DATABASE_URL=postgresql://USER:PASSWORD@DB_HOST:5432/DB_NAME
+```
+
+The service creates its PostgreSQL tables and indexes at startup and records schema version 1 in `schema_migrations`. PostgreSQL uses `psycopg` 3 and dictionary rows. Do not commit the connection URL or put it in client-side configuration. Require TLS for remote database connections, restrict network access to the gateway, use a dedicated least-privilege database role, and enable managed backups and point-in-time recovery. Existing SQLite data is not automatically copied to PostgreSQL; use a separately tested export/import procedure before cutover.
+
+The delivery worker uses PostgreSQL row-level locking with `FOR UPDATE SKIP LOCKED` so multiple workers can claim different jobs without competing for the same row. SQLite continues to use `BEGIN IMMEDIATE`.
+
 ## API
 
 - `GET /health` — health check.
@@ -35,4 +47,4 @@ Administrator routes require `Authorization: Bearer <IILP_ADMIN_KEY>`. Partner r
 
 ## Important implementation limits
 
-This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite and a durable transactional outbox, and includes a transport-agnostic worker, but does not include a bank adapter or an approved external delivery adapter. Accepted messages and their pending outbox jobs are written in the same database transaction. The worker marks a job delivered only when its configured adapter returns successfully. Adapter configuration is mandatory; the worker refuses to start without `IILP_DELIVERY_ADAPTER=module:function`. Implement and approve an adapter that uses HTTPS, destination allowlists, strict timeouts, outbound authentication and idempotency before enabling delivery. Retries use exponential backoff and a configurable maximum attempt count (`IILP_DELIVERY_MAX_ATTEMPTS`, default 8); expired processing leases can be reclaimed after `IILP_DELIVERY_LEASE_SECONDS` (default 300). Run `python delivery_worker.py` as a separate supervised process after configuring the adapter. Before production, migrate persistence to PostgreSQL, extend rate limiting/audit storage for multi-instance operation and add observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
+This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite and a durable transactional outbox, and includes a transport-agnostic worker, but does not include a bank adapter or an approved external delivery adapter. Accepted messages and their pending outbox jobs are written in the same database transaction. The worker marks a job delivered only when its configured adapter returns successfully. Adapter configuration is mandatory; the worker refuses to start without `IILP_DELIVERY_ADAPTER=module:function`. Implement and approve an adapter that uses HTTPS, destination allowlists, strict timeouts, outbound authentication and idempotency before enabling delivery. Retries use exponential backoff and a configurable maximum attempt count (`IILP_DELIVERY_MAX_ATTEMPTS`, default 8); expired processing leases can be reclaimed after `IILP_DELIVERY_LEASE_SECONDS` (default 300). Run `python delivery_worker.py` as a separate supervised process after configuring the adapter. PostgreSQL support is implemented, but has not yet been validated against a live PostgreSQL server in this Android environment. Before production, run the PostgreSQL integration suite against a real server, extend rate limiting to a shared atomic counter for multi-instance operation, add observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
