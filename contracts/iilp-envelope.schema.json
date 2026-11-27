@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://infilink.example/schemas/iilp-envelope.schema.json",
+  "title": "IILP Message Envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["messageId", "destination", "messageType", "timestamp", "payload"],
+  "properties": {
+    "messageId": {"type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$"},
+    "source": {"type": "string", "description": "Informational only; the gateway derives authoritative sender identity from authentication."},
+    "destination": {"type": "string", "minLength": 1, "maxLength": 128},
+    "messageType": {"type": "string", "minLength": 1, "maxLength": 128},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "payload": {"type": "object", "description": "Application-defined JSON payload; gateway enforces maximum encoded message size."}
+  }
+}
