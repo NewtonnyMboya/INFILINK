@@ -1,5 +1,38 @@
 # INFILINK
 
-Independent infrastructure for INFILINK and the International InfiLink Protocol (IILP).
+Independent infrastructure for the INFILINK platform and the International InfiLink Protocol (IILP).
 
-Initial repository scaffold. Never commit API keys, passwords, private keys, identity files or production credentials.
+## Project goals
+
+- Provide a secure IILP gateway for authenticated partner-to-partner messaging.
+- Provide a commercial control plane for business onboarding, plans, entitlements and usage.
+- Integrate external financial and enterprise systems through isolated adapters.
+- Keep deployment, data ownership, secrets and operational controls under INFILINK's control.
+
+## Repository layout
+
+- `services/iilp-gateway/` — IILP gateway service scaffold and implementation notes.
+- `docs/` — architecture, security and operational design.
+- `contracts/` — protocol message contracts.
+- `infra/` — deployment and operations templates (to be added).
+
+## Current status
+
+This repository is the initial project scaffold. It does not yet provide a production-ready gateway, live bank connectivity, payment processing, or production hosting. Those capabilities must be implemented and tested before launch.
+
+## Security rules
+
+- Never commit API keys, passwords, private keys, access tokens, identity files or production connection strings.
+- Use environment variables or a managed secret store for runtime secrets.
+- Store partner credentials as hashes where possible; support rotation and revocation.
+- Authenticate the partner independently of message fields. Never trust a client-supplied `source` as identity.
+- Enforce message size limits, timestamp windows, idempotency, rate limits and partner-level data isolation.
+- Do not treat a browser redirect or screenshot as proof of payment.
+
+## Development
+
+See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/security.md) and [services/iilp-gateway/README.md](services/iilp-gateway/README.md).
+
+## License
+
+No license has been selected yet. All rights are reserved unless a license is added by the repository owner.
