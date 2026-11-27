@@ -178,3 +178,29 @@ def test_partner_rate_limit_enforced(tmp_path, monkeypatch):
     })
     assert second.status_code == 429
     assert "rate limit" in second.json()["detail"].lower()
+
+def test_message_is_atomically_enqueued_for_delivery(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-queue", "Queue Partner")
+    message = {
+        "messageId": "queue-message-001",
+        "destination": "infilink-core",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"invoice": "INV-QUEUE"},
+    }
+    accepted = signed_post(client, token, message)
+    assert accepted.status_code == 201
+
+    jobs = client.get(
+        "/api/iilp/v1/delivery-jobs",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    )
+    assert jobs.status_code == 200
+    assert len(jobs.json()["jobs"]) == 1
+    job = jobs.json()["jobs"][0]
+    assert job["partner_id"] == "partner-queue"
+    assert job["message_id"] == "queue-message-001"
+    assert job["status"] == "pending"
+    assert job["attempt_count"] == 0
+
