@@ -23,7 +23,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, init_db as database_init_db
+from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, init_db as database_init_db\nfrom sentinel_client import emit_sentinel_event
 
 APP_VERSION = "0.1.0"
 DB_PATH = os.getenv("IILP_DB_PATH", "iilp.sqlite3")
