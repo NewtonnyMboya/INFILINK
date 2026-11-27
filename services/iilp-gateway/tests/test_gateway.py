@@ -22,7 +22,7 @@ def signed_post(client, token, message, nonce=None, timestamp=None, signature_ov
     raw = json.dumps(message, separators=(",", ":")).encode()
     timestamp = str(int(time.time()) if timestamp is None else timestamp)
     nonce = nonce or secrets.token_urlsafe(18)
-    canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+    canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + raw
     signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
     if signature_override is not None:
         signature = signature_override
