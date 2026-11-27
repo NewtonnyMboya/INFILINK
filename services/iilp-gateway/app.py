@@ -181,7 +181,7 @@ def verify_partner_signature(partner, raw, timestamp_header, nonce, signature):
         raise HTTPException(status_code=400, detail="Invalid IILP request timestamp.")
     if abs(int(time.time()) - request_timestamp) > MAX_CLOCK_SKEW_SECONDS:
         raise HTTPException(status_code=401, detail="IILP request signature timestamp is outside the allowed window.")
-    canonical = timestamp_header.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+    canonical = timestamp_header.encode() + b"\n" + nonce.encode() + b"\n" + raw
     expected = hmac.new(partner["_token"].encode(), canonical, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, signature.lower()):
         raise HTTPException(status_code=401, detail="Invalid IILP request signature.")
