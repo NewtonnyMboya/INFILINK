@@ -8,12 +8,14 @@ Executable FastAPI gateway starter with SQLite persistence for local development
 cd services/iilp-gateway
 python -m venv .venv
 . .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env
 # Set IILP_ADMIN_KEY and IILP_TOKEN_PEPPER to different random secrets.
 set -a && . ./.env && set +a
 uvicorn app:app --host 127.0.0.1 --port 8080
 ```
+
+Run the automated tests with `pytest` from this directory. They cover health, administrator authentication, partner message isolation, duplicate message IDs and credential revocation.
 
 OpenAPI docs are available at `/docs` during local development.
 
