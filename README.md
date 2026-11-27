@@ -38,3 +38,11 @@ See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/securi
 No license has been selected yet. All rights are reserved unless a license is added by the repository owner.
 
 # INFILINK SENTINEL
+
+## Security and observability
+
+- `services/sentinel/` — INFILINK SENTINEL security and monitoring service scaffold.
+- `docs/sentinel-architecture.md` — Sentinel topology and integration phases.
+- `docs/sentinel-security.md` — Sentinel security baseline.
+
+Sentinel is an initial implementation scaffold, not yet deployed or connected to live production services. See `services/sentinel/README.md` for run instructions and limitations.
