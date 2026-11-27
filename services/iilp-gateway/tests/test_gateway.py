@@ -148,7 +148,7 @@ def test_partner_rate_limit_and_daily_quota(tmp_path, monkeypatch):
     assert first.status_code == 201
     second = signed_post(client, token, message("quota-msg-0002"))
     assert second.status_code == 429
-    assert "daily quota" in second.json()["detail"].lower()
+    assert "daily message quota" in second.json()["detail"].lower()
 
     events = client.get("/api/iilp/v1/audit", headers={"Authorization": "Bearer " + "A" * 48})
     assert events.status_code == 200
