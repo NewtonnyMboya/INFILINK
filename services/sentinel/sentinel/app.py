@@ -12,7 +12,10 @@ from pathlib import Path
 
 STARTED = time.time()
 LOCK = threading.Lock()
-COUNTERS = {"requests": 0, "hmac_valid": 0, "hmac_rejected": 0}
+COUNTERS = {"requests": 0, "hmac_valid": 0, "hmac_rejected": 0, "events_accepted": 0, "events_rejected": 0}
+EVENT_NONCES: dict[str, int] = {}
+ALLOWED_EVENT_TYPES = {"partner.registered", "partner.revoked", "message.signature", "message.rate_limit", "message.daily_quota", "message.accepted", "gateway.error"}
+ALLOWED_OUTCOMES = {"success", "rejected", "duplicate", "not_found", "accepted"}
 MAX_BODY = 256 * 1024
 AUDIT_PATH = Path(os.getenv("SENTINEL_AUDIT_FILE", "./var/sentinel-audit.jsonl"))
 
