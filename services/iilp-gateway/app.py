@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -78,6 +79,13 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_messages_partner_received
             ON messages(partner_id, received_at DESC);
+        CREATE TABLE IF NOT EXISTS request_nonces (
+            partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+            nonce TEXT NOT NULL,
+            request_timestamp INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(partner_id, nonce)
+        );
         """)
 
 
@@ -133,7 +141,36 @@ def authenticated_partner(authorization: str | None = Header(default=None)) -> d
         ).fetchone()
     if row is None or row["status"] != "active":
         raise HTTPException(status_code=401, detail="Invalid or revoked partner credential.")
-    return dict(row)
+    result = dict(row)
+    result["_token"] = raw_token
+    return result
+
+
+def verify_partner_signature(partner, raw, timestamp_header, nonce, signature):
+    if not timestamp_header or not nonce or not signature:
+        raise HTTPException(status_code=401, detail="IILP request signature headers are required.")
+    if len(nonce) < 16 or len(nonce) > 128 or not all(c.isalnum() or c in "-_." for c in nonce):
+        raise HTTPException(status_code=400, detail="Invalid IILP nonce.")
+    try:
+        request_timestamp = int(timestamp_header)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid IILP request timestamp.")
+    if abs(int(time.time()) - request_timestamp) > MAX_CLOCK_SKEW_SECONDS:
+        raise HTTPException(status_code=401, detail="IILP request signature timestamp is outside the allowed window.")
+    canonical = timestamp_header.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+    expected = hmac.new(partner["_token"].encode(), canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature.lower()):
+        raise HTTPException(status_code=401, detail="Invalid IILP request signature.")
+    try:
+        with connect_db() as conn:
+            conn.execute(
+                "INSERT INTO request_nonces(partner_id, nonce, request_timestamp, created_at) VALUES (?, ?, ?, ?)",
+                (partner["partner_id"], nonce, request_timestamp, iso_now()),
+            )
+            conn.execute("DELETE FROM request_nonces WHERE request_timestamp < ?",
+                         (int(time.time()) - MAX_CLOCK_SKEW_SECONDS * 2,))
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="IILP request nonce has already been used.")
 
 
 class PartnerCreate(BaseModel):
@@ -208,10 +245,14 @@ def revoke_partner(partner_id: str) -> dict[str, str]:
 async def submit_message(
     request: Request,
     partner: dict[str, str] = Depends(authenticated_partner),
+    x_iilp_timestamp: str | None = Header(default=None),
+    x_iilp_nonce: str | None = Header(default=None),
+    x_iilp_signature: str | None = Header(default=None),
 ) -> dict[str, str]:
     raw = await request.body()
     if len(raw) > MAX_MESSAGE_BYTES:
         raise HTTPException(status_code=413, detail="Message exceeds configured size limit.")
+    verify_partner_signature(partner, raw, x_iilp_timestamp, x_iilp_nonce, x_iilp_signature)
     try:
         body = MessageEnvelope.model_validate_json(raw)
     except Exception as exc:
