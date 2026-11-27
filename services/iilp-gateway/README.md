@@ -1,18 +1,33 @@
 # IILP Gateway service
 
-This directory is reserved for the independently deployable IILP Gateway.
+Executable FastAPI gateway starter with SQLite persistence for local development.
 
-## Required API surface
+## Local setup
 
-- `GET /health` — liveness/readiness information; never disclose secrets.
-- `POST /api/iilp/v1/partners` — administrator-only partner registration.
-- `GET /api/iilp/v1/partners` — administrator-only partner listing.
-- `POST /api/iilp/v1/partners/{partner_id}/revoke` — administrator-only revocation.
-- `POST /api/iilp/v1/partner/messages` — authenticated partner message submission.
-- `GET /api/iilp/v1/partner/messages` — authenticated, partner-scoped retrieval.
+```bash
+cd services/iilp-gateway
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# Set IILP_ADMIN_KEY and IILP_TOKEN_PEPPER to different random secrets.
+set -a && . ./.env && set +a
+uvicorn app:app --host 127.0.0.1 --port 8080
+```
 
-## Implementation requirements
+OpenAPI docs are available at `/docs` during local development.
 
-Use persistent database storage and migrations; do not use in-memory storage for production messages. Store partner token hashes only. Derive sender identity from authentication, not request body. Enforce scopes, message limits, rate limits, timestamp checks and idempotency. Test valid/invalid credentials, cross-partner access, duplicate IDs, replay, revocation and oversized payloads.
+## API
 
-No production implementation is included in this initial scaffold.
+- `GET /health` — health check.
+- `POST /api/iilp/v1/partners` — administrator registers a partner and receives its token once.
+- `GET /api/iilp/v1/partners` — administrator lists partner metadata (never token values).
+- `POST /api/iilp/v1/partners/{partner_id}/revoke` — administrator revokes a partner token.
+- `POST /api/iilp/v1/partner/messages` — partner submits a message.
+- `GET /api/iilp/v1/partner/messages` — partner retrieves only its own messages.
+
+Administrator routes require `Authorization: Bearer <IILP_ADMIN_KEY>`. Partner routes require the one-time partner token in the same header.
+
+## Important implementation limits
+
+This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite, has no partner HMAC request-signature protocol, no per-partner quotas/rate limiter, no delivery queue, no bank adapter and no TLS termination. Before production, migrate persistence to PostgreSQL, add rate limiting and signed requests, add audit events and observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
