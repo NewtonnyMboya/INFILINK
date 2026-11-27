@@ -173,7 +173,7 @@ def create_partner(body: PartnerCreate) -> dict[str, Any]:
                    VALUES (?, ?, ?, 'active', ?, ?, ?)""",
                 (body.partner_id,body.display_name,token_digest(token),now,body.rate_limit_per_minute,body.daily_quota),
             )
-    except sqlite3.IntegrityError:
+    except INTEGRITY_ERRORS:
         raise HTTPException(status_code=409, detail="Partner ID already exists.")
     audit_event(body.partner_id, "partner.registered", "success", "Partner credentials issued")
     # The plaintext token is returned once and is never stored.
@@ -291,7 +291,7 @@ async def submit_message(
                    VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
                 (partner["partner_id"], body.messageId, received_at, received_at, received_at),
             )
-    except sqlite3.IntegrityError:
+    except INTEGRITY_ERRORS:
         audit_event(partner["partner_id"],"message.accepted","duplicate","Duplicate message identifier")
         raise HTTPException(status_code=409, detail="Duplicate messageId for this partner.")
     audit_event(partner["partner_id"],"message.accepted","success","IILP message accepted")
