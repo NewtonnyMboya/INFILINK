@@ -1,0 +1,182 @@
+"""Database backends for the IILP Gateway.
+
+SQLite is retained for local development. PostgreSQL is selected with
+IILP_DATABASE_URL and uses psycopg 3 with dict rows and transactional DDL.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from typing import Iterator
+
+DATABASE_URL = os.getenv("IILP_DATABASE_URL", "").strip()
+IS_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://", "postgresql+psycopg://"))
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+    POSTGRES_INTEGRITY_ERRORS = (psycopg.IntegrityError,)
+except ImportError:  # PostgreSQL driver is only required when PostgreSQL is selected.
+    psycopg = None
+    dict_row = None
+    POSTGRES_INTEGRITY_ERRORS = ()
+
+INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + POSTGRES_INTEGRITY_ERRORS
+
+
+class PostgresConnection:
+    """Small compatibility wrapper for the gateway's qmark-style SQL."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, query: str, params=()):
+        return self.connection.execute(query.replace("?", "%s"), params)
+
+    def close(self):
+        self.connection.close()
+
+
+@contextmanager
+def connect_db(db_path: str) -> Iterator[object]:
+    if IS_POSTGRES:
+        if psycopg is None:
+            raise RuntimeError(
+                "IILP_DATABASE_URL selects PostgreSQL, but psycopg is not installed. "
+                "Install the gateway requirements."
+            )
+        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        url = url.replace("postgresql+psycopg://", "postgresql://", 1)
+        with psycopg.connect(url, row_factory=dict_row, connect_timeout=10) as raw:
+            yield PostgresConnection(raw)
+        return
+
+    conn = sqlite3.connect(db_path, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(db_path: str) -> None:
+    if not IS_POSTGRES:
+        with connect_db(db_path) as conn:
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS partners (
+                partner_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','revoked')),
+                created_at TEXT NOT NULL,
+                revoked_at TEXT,
+                rate_limit_per_minute INTEGER NOT NULL DEFAULT 60,
+                daily_quota INTEGER NOT NULL DEFAULT 10000
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                partner_id TEXT NOT NULL REFERENCES partners(partner_id),
+                message_id TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                UNIQUE(partner_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_partner_received
+                ON messages(partner_id, received_at DESC);
+            CREATE TABLE IF NOT EXISTS delivery_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                partner_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','processing','delivered','failed')),
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                available_at TEXT NOT NULL,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(partner_id, message_id),
+                FOREIGN KEY(partner_id, message_id) REFERENCES messages(partner_id, message_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_delivery_jobs_ready
+                ON delivery_jobs(status, available_at, id);
+            CREATE TABLE IF NOT EXISTS request_nonces (
+                partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+                nonce TEXT NOT NULL,
+                request_timestamp INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(partner_id, nonce)
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                partner_id TEXT,
+                event_type TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
+            """)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(partners)")}
+            if "rate_limit_per_minute" not in columns:
+                conn.execute("ALTER TABLE partners ADD COLUMN rate_limit_per_minute INTEGER NOT NULL DEFAULT 60")
+            if "daily_quota" not in columns:
+                conn.execute("ALTER TABLE partners ADD COLUMN daily_quota INTEGER NOT NULL DEFAULT 10000")
+        return
+
+    if psycopg is None:
+        raise RuntimeError("Install psycopg[binary] to use PostgreSQL.")
+    with connect_db(db_path) as conn:
+        statements = [
+            """CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""",
+            """CREATE TABLE IF NOT EXISTS partners (
+                partner_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                token_hash TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','revoked')),
+                created_at TEXT NOT NULL, revoked_at TEXT,
+                rate_limit_per_minute INTEGER NOT NULL DEFAULT 60,
+                daily_quota INTEGER NOT NULL DEFAULT 10000
+            )""",
+            """CREATE TABLE IF NOT EXISTS messages (
+                id BIGSERIAL PRIMARY KEY, partner_id TEXT NOT NULL REFERENCES partners(partner_id),
+                message_id TEXT NOT NULL, destination TEXT NOT NULL, message_type TEXT NOT NULL,
+                timestamp TEXT NOT NULL, payload_json TEXT NOT NULL, received_at TEXT NOT NULL,
+                UNIQUE(partner_id, message_id)
+            )""",
+            """CREATE TABLE IF NOT EXISTS delivery_jobs (
+                id BIGSERIAL PRIMARY KEY, partner_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','processing','delivered','failed')),
+                attempt_count INTEGER NOT NULL DEFAULT 0, available_at TEXT NOT NULL,
+                last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE(partner_id, message_id),
+                FOREIGN KEY(partner_id, message_id)
+                    REFERENCES messages(partner_id, message_id) ON DELETE CASCADE
+            )""",
+            """CREATE TABLE IF NOT EXISTS request_nonces (
+                partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+                nonce TEXT NOT NULL, request_timestamp BIGINT NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY(partner_id, nonce)
+            )""",
+            """CREATE TABLE IF NOT EXISTS audit_events (
+                id BIGSERIAL PRIMARY KEY, partner_id TEXT, event_type TEXT NOT NULL,
+                outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_messages_partner_received ON messages(partner_id, received_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_jobs_ready ON delivery_jobs(status, available_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC)",
+        ]
+        for statement in statements:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?) ON CONFLICT(version) DO NOTHING",
+            (1,),
+        )
