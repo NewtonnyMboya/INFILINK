@@ -83,6 +83,21 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_messages_partner_received
             ON messages(partner_id, received_at DESC);
+        CREATE TABLE IF NOT EXISTS delivery_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            partner_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','processing','delivered','failed')),
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            available_at TEXT NOT NULL,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(partner_id, message_id),
+            FOREIGN KEY(partner_id, message_id) REFERENCES messages(partner_id, message_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_delivery_jobs_ready
+            ON delivery_jobs(status, available_at, id);
         CREATE TABLE IF NOT EXISTS request_nonces (
             partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
             nonce TEXT NOT NULL,
@@ -343,6 +358,12 @@ async def submit_message(
                     received_at,
                 ),
             )
+            conn.execute(
+                """INSERT INTO delivery_jobs
+                   (partner_id, message_id, status, attempt_count, available_at, created_at, updated_at)
+                   VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
+                (partner["partner_id"], body.messageId, received_at, received_at, received_at),
+            )
     except sqlite3.IntegrityError:
         audit_event(partner["partner_id"],"message.accepted","duplicate","Duplicate message identifier")
         raise HTTPException(status_code=409, detail="Duplicate messageId for this partner.")
@@ -353,6 +374,27 @@ async def submit_message(
         "status": "accepted",
         "received_at": received_at,
     }
+
+
+@app.get("/api/iilp/v1/delivery-jobs", dependencies=[Depends(require_admin)])
+def list_delivery_jobs(
+    limit: int = Query(default=100, ge=1, le=500),
+    job_status: str | None = Query(default=None, alias="status"),
+) -> dict[str, list[dict[str, Any]]]:
+    if job_status and job_status not in {"pending", "processing", "delivered", "failed"}:
+        raise HTTPException(status_code=400, detail="Invalid delivery job status.")
+    sql = """SELECT id, partner_id, message_id, status, attempt_count,
+                    available_at, last_error, created_at, updated_at
+             FROM delivery_jobs"""
+    params: list[Any] = []
+    if job_status:
+        sql += " WHERE status=?"
+        params.append(job_status)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    with connect_db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"jobs": [dict(row) for row in rows]}
 
 
 @app.get("/api/iilp/v1/partner/messages")
