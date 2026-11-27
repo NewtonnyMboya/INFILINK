@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 
 import app as gateway
+import database
 
 
 def setup_client(tmp_path, monkeypatch):
@@ -15,6 +16,9 @@ def setup_client(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "ADMIN_KEY", "A" * 48)
     monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
     gateway.init_db()
+    if database.IS_POSTGRES:
+        with gateway.connect_db() as conn:
+            conn.execute("TRUNCATE TABLE audit_events, delivery_jobs, request_nonces, messages, partners RESTART IDENTITY CASCADE")
     return TestClient(gateway.app)
 
 
