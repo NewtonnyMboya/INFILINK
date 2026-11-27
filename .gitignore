@@ -1,0 +1,28 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+identity.json
+secrets/
+private/
+
+# Runtime and build output
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+dist/
+build/
+coverage/
+*.log
+*.sqlite
+*.db
+.DS_Store
+.idea/
+.vscode/
