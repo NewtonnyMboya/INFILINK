@@ -221,7 +221,7 @@ def health() -> dict[str, str]:
 
 
 @app.post("/api/iilp/v1/partners", dependencies=[Depends(require_admin)], status_code=201)
-def create_partner(body: PartnerCreate) -> dict[str, str]:
+def create_partner(body: PartnerCreate) -> dict[str, Any]:
     token = secrets.token_urlsafe(32)
     now = iso_now()
     try:
