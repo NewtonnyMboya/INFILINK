@@ -25,6 +25,7 @@ OpenAPI docs are available at `/docs` during local development.
 - `POST /api/iilp/v1/partners` — administrator registers a partner and receives its token once; optional `rate_limit_per_minute` (default 60) and `daily_quota` (default 10000) settings can be supplied.
 - `GET /api/iilp/v1/partners` — administrator lists partner metadata (never token values).
 - `GET /api/iilp/v1/audit` — administrator reads security and operational audit metadata.
+- `GET /api/iilp/v1/delivery-jobs` — administrator inspects the durable delivery outbox (filter with `?status=pending|processing|delivered|failed`).
 - `POST /api/iilp/v1/partners/{partner_id}/revoke` — administrator revokes a partner token.
 - `POST /api/iilp/v1/partner/messages` — partner submits a message.
 - `GET /api/iilp/v1/partner/messages` — partner retrieves only its own messages.
@@ -33,4 +34,4 @@ Administrator routes require `Authorization: Bearer <IILP_ADMIN_KEY>`. Partner r
 
 ## Important implementation limits
 
-This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite, has no delivery queue, no bank adapter and no TLS termination. Before production, migrate persistence to PostgreSQL, extend rate limiting/audit storage for multi-instance operation and add observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
+This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite and a durable transactional outbox, but has no queue consumer/worker, external delivery adapter, bank adapter or TLS termination. Accepted messages and their pending outbox jobs are written in the same database transaction. The outbox is a persistence foundation only: it does not claim that a downstream system has received a message. Before production, migrate persistence to PostgreSQL, extend rate limiting/audit storage for multi-instance operation and add observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
