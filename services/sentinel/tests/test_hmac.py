@@ -22,3 +22,10 @@ class HMACTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_event_allowlist_and_schema_are_documented(self):
+        from sentinel.app import ALLOWED_EVENT_TYPES, ALLOWED_OUTCOMES
+        self.assertIn("message.signature", ALLOWED_EVENT_TYPES)
+        self.assertIn("partner.revoked", ALLOWED_EVENT_TYPES)
+        self.assertNotIn("arbitrary.command", ALLOWED_EVENT_TYPES)
+        self.assertIn("rejected", ALLOWED_OUTCOMES)
