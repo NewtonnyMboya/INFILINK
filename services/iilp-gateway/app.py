@@ -23,7 +23,8 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, init_db as database_init_db\nfrom sentinel_client import emit_sentinel_event
+from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, init_db as database_init_db
+from sentinel_client import emit_sentinel_event\nfrom sentinel_client import emit_sentinel_event
 
 APP_VERSION = "0.1.0"
 DB_PATH = os.getenv("IILP_DB_PATH", "iilp.sqlite3")
@@ -66,6 +67,7 @@ def audit_event(partner_id: str | None, event_type: str, outcome: str, detail: s
     with connect_db() as conn:
         conn.execute("INSERT INTO audit_events(partner_id,event_type,outcome,detail,created_at) VALUES (?,?,?,?,?)",
                      (partner_id,event_type,outcome,detail[:240],iso_now()))
+    emit_sentinel_event(event_type, outcome, partner_id)
 
 
 def require_secret_config() -> None:
