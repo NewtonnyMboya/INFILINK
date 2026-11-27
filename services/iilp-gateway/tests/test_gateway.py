@@ -204,3 +204,47 @@ def test_message_is_atomically_enqueued_for_delivery(tmp_path, monkeypatch):
     assert job["status"] == "pending"
     assert job["attempt_count"] == 0
 
+def test_delivery_worker_marks_acknowledged_job_delivered(tmp_path, monkeypatch):
+    import delivery_worker
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-worker", "Worker Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "worker-message-001",
+        "destination": "approved-adapter",
+        "messageType": "test.event",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"safe": True},
+    })
+    assert accepted.status_code == 201
+
+    delivered = []
+    assert delivery_worker.process_one(lambda job: delivered.append(job))
+    assert delivered[0]["message_id"] == "worker-message-001"
+    jobs = client.get("/api/iilp/v1/delivery-jobs",
+                      headers={"Authorization": "Bearer " + "A" * 48})
+    assert jobs.json()["jobs"][0]["status"] == "delivered"
+
+
+def test_delivery_worker_retries_failed_delivery(tmp_path, monkeypatch):
+    import delivery_worker
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-retry", "Retry Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "retry-message-001",
+        "destination": "approved-adapter",
+        "messageType": "test.event",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"safe": True},
+    })
+    assert accepted.status_code == 201
+
+    monkeypatch.setattr(delivery_worker, "MAX_ATTEMPTS", 3)
+    assert delivery_worker.process_one(lambda job: (_ for _ in ()).throw(TimeoutError()))
+    jobs = client.get("/api/iilp/v1/delivery-jobs?status=pending",
+                      headers={"Authorization": "Bearer " + "A" * 48})
+    job = jobs.json()["jobs"][0]
+    assert job["attempt_count"] == 1
+    assert job["last_error"] == "TimeoutError: delivery adapter failed"
+
