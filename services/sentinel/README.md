@@ -28,3 +28,15 @@ HMAC authenticates integrity and possession of a shared secret; it does not encr
 
 ## Status
 Initial code scaffold only. Not deployed, not yet connected to live INFILINK/IILP services, and not a certified security product.
+
+## IILP Gateway event integration
+
+The gateway can forward allowlisted audit metadata to `POST /v1/events`. Configure the same independently generated secret in both services:
+
+- Sentinel: `SENTINEL_IILP_GATEWAY_SECRET`
+- IILP Gateway: `SENTINEL_IILP_GATEWAY_SECRET`
+- IILP Gateway: `SENTINEL_EVENTS_URL=https://<internal-sentinel-host>`
+
+The gateway reporter is best-effort with a two-second timeout: Sentinel outages do not fail gateway operations. Events are HMAC-SHA256 authenticated using the same timestamp-and-exact-body scheme as `/v1/verify`, plus a unique nonce. Sentinel accepts only defined event types and outcomes, records metadata only, and rejects reused nonces. Do not expose this endpoint publicly; use private networking or an authenticated TLS reverse proxy. Generate a dedicated random secret; do not reuse partner tokens, the gateway admin key, or the original verification secret.
+
+This integration is an event-forwarding path in source code. It becomes live only after both services are deployed with matching secrets and the private endpoint URL configured.
