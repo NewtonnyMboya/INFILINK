@@ -28,8 +28,8 @@ OpenAPI docs are available at `/docs` during local development.
 - `POST /api/iilp/v1/partner/messages` — partner submits a message.
 - `GET /api/iilp/v1/partner/messages` — partner retrieves only its own messages.
 
-Administrator routes require `Authorization: Bearer <IILP_ADMIN_KEY>`. Partner routes require the one-time partner token in the same header.
+Administrator routes require `Authorization: Bearer <IILP_ADMIN_KEY>`. Partner routes require the one-time partner token in the same header. Message submission also requires `X-IILP-Timestamp` (Unix seconds), `X-IILP-Nonce` (a fresh random value of 16–128 URL-safe characters), and `X-IILP-Signature` (HMAC-SHA256 hex). Sign the exact raw request body using `timestamp + newline + nonce + newline + raw_body`; the partner API token is the HMAC key. The gateway validates the timestamp window, compares signatures in constant time, and stores each nonce per partner to prevent replay. Never log or expose partner tokens.
 
 ## Important implementation limits
 
-This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite, has no partner HMAC request-signature protocol, no per-partner quotas/rate limiter, no delivery queue, no bank adapter and no TLS termination. Before production, migrate persistence to PostgreSQL, add rate limiting and signed requests, add audit events and observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
+This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite, has no per-partner quotas/rate limiter, no delivery queue, no bank adapter and no TLS termination. Before production, migrate persistence to PostgreSQL, add rate limiting and audit events and observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
