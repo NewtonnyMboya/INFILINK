@@ -74,6 +74,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "not_found"})
 
     def do_POST(self):
+        if self.path == "/v1/events":
+            self.handle_event()
+            return
         if self.path != "/v1/verify":
             self.send_json(404, {"error": "not_found"})
             return
@@ -93,6 +96,55 @@ class Handler(BaseHTTPRequestHandler):
             COUNTERS["hmac_valid" if valid else "hmac_rejected"] += 1
         audit("hmac_verification", result="accepted" if valid else "rejected", remote_ip=self.client_address[0])
         self.send_json(200 if valid else 401, {"verified": valid})
+
+
+    def handle_event(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 16 * 1024:
+            self.send_json(413, {"error": "invalid_body_size"})
+            return
+        body = self.rfile.read(length)
+        secret = os.getenv("SENTINEL_IILP_GATEWAY_SECRET", "")
+        timestamp = self.headers.get("X-Sentinel-Timestamp", "")
+        signature = self.headers.get("X-Sentinel-Signature", "")
+        nonce = self.headers.get("X-Sentinel-Nonce", "")
+        valid = bool(nonce and 16 <= len(nonce) <= 128 and nonce.isascii()
+                     and verify_hmac(timestamp, body, signature, secret))
+        event = None
+        if valid:
+            try:
+                event = json.loads(body)
+                valid = (isinstance(event, dict)
+                         and set(event).issubset({"event_id", "event_type", "outcome", "partner_id", "occurred_at"})
+                         and isinstance(event.get("event_id"), str) and 8 <= len(event["event_id"]) <= 128
+                         and event.get("event_type") in ALLOWED_EVENT_TYPES
+                         and event.get("outcome") in ALLOWED_OUTCOMES
+                         and (event.get("partner_id") is None or
+                              (isinstance(event.get("partner_id"), str) and len(event["partner_id"]) <= 64)))
+            except (ValueError, TypeError):
+                valid = False
+        now = int(time.time())
+        with LOCK:
+            for old_nonce, expiry in list(EVENT_NONCES.items()):
+                if expiry < now:
+                    EVENT_NONCES.pop(old_nonce, None)
+            replay = valid and nonce in EVENT_NONCES
+            if valid and not replay:
+                EVENT_NONCES[nonce] = now + 600
+                COUNTERS["events_accepted"] += 1
+            else:
+                COUNTERS["events_rejected"] += 1
+            COUNTERS["requests"] += 1
+        if not valid or replay:
+            self.send_json(409 if replay else 401, {"accepted": False, "error": "replayed_event" if replay else "invalid_event"})
+            return
+        audit("gateway_event", event_id=event["event_id"], event_type=event["event_type"],
+              outcome=event["outcome"], partner_id=event.get("partner_id"),
+              source="iilp-gateway", remote_ip=self.client_address[0])
+        self.send_json(202, {"accepted": True, "event_id": event["event_id"]})
 
 
 def main() -> None:
