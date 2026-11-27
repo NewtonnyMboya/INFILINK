@@ -23,7 +23,7 @@ AUDIT_PATH = Path(os.getenv("SENTINEL_AUDIT_FILE", "./var/sentinel-audit.jsonl")
 def audit(event: str, **fields: object) -> None:
     record = {"time": datetime.now(timezone.utc).isoformat(), "service": "infilink-sentinel", "event": event, **fields}
     AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\\n"
+    line = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
     with LOCK:
         fd = os.open(AUDIT_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
