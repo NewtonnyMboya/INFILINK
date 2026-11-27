@@ -121,3 +121,60 @@ def test_signed_request_rejects_missing_invalid_stale_and_replayed_signatures(tm
     assert first.status_code == 201
     replay = signed_post(client, token, message, nonce=nonce)
     assert replay.status_code == 409
+
+
+
+def test_partner_rate_limit_and_daily_quota(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    response = client.post(
+        "/api/iilp/v1/partners",
+        headers={"Authorization": "Bearer " + "A" * 48},
+        json={"partner_id": "partner-limits", "display_name": "Limited Partner",
+              "rate_limit_per_minute": 10, "daily_quota": 1},
+    )
+    assert response.status_code == 201
+    token = response.json()["api_token"]
+
+    def message(message_id):
+        return {
+            "messageId": message_id,
+            "destination": "infilink-core",
+            "messageType": "test.event",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "payload": {"test": True},
+        }
+
+    first = signed_post(client, token, message("quota-msg-0001"))
+    assert first.status_code == 201
+    second = signed_post(client, token, message("quota-msg-0002"))
+    assert second.status_code == 429
+    assert "daily quota" in second.json()["detail"].lower()
+
+    events = client.get("/api/iilp/v1/audit", headers={"Authorization": "Bearer " + "A" * 48})
+    assert events.status_code == 200
+    kinds = [event["event_type"] for event in events.json()["events"]]
+    assert "partner.registered" in kinds
+    assert "message.accepted" in kinds
+    assert "message.daily_quota" in kinds
+
+
+def test_partner_rate_limit_enforced(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    response = client.post(
+        "/api/iilp/v1/partners",
+        headers={"Authorization": "Bearer " + "A" * 48},
+        json={"partner_id": "partner-rate", "display_name": "Rate Limited",
+              "rate_limit_per_minute": 1, "daily_quota": 20},
+    )
+    token = response.json()["api_token"]
+    first = signed_post(client, token, {
+        "messageId": "rate-msg-0001", "destination": "core", "messageType": "test",
+        "timestamp": datetime.now(timezone.utc).isoformat(), "payload": {}
+    })
+    assert first.status_code == 201
+    second = signed_post(client, token, {
+        "messageId": "rate-msg-0002", "destination": "core", "messageType": "test",
+        "timestamp": datetime.now(timezone.utc).isoformat(), "payload": {}
+    })
+    assert second.status_code == 429
+    assert "rate limit" in second.json()["detail"].lower()
