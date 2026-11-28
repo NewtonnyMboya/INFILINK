@@ -12,13 +12,15 @@ import database
 
 
 def setup_client(tmp_path, monkeypatch):
+    # Force every test onto its own SQLite database; never connect to live Neon.
+    monkeypatch.setattr(database, "IS_POSTGRES", False)
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    import delivery_worker
+    monkeypatch.setattr(delivery_worker, "IS_POSTGRES", False)
     monkeypatch.setattr(gateway, "DB_PATH", str(tmp_path / "test.sqlite3"))
     monkeypatch.setattr(gateway, "ADMIN_KEY", "A" * 48)
     monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
     gateway.init_db()
-    if database.IS_POSTGRES:
-        with gateway.connect_db() as conn:
-            conn.execute("TRUNCATE TABLE audit_events, delivery_jobs, request_nonces, messages, partners RESTART IDENTITY CASCADE")
     return TestClient(gateway.app)
 
 
@@ -251,4 +253,3 @@ def test_delivery_worker_retries_failed_delivery(tmp_path, monkeypatch):
     job = jobs.json()["jobs"][0]
     assert job["attempt_count"] == 1
     assert job["last_error"] == "TimeoutError: delivery adapter failed"
-
