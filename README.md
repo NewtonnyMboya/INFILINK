@@ -31,7 +31,7 @@ This repository is the initial project scaffold. It does not yet provide a produ
 
 ## Development
 
-See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/security.md) and [services/iilp-gateway/README.md](services/iilp-gateway/README.md).
+See [docs/architecture.md](docs/architecture.md), [docs/platform-architecture.md](docs/platform-architecture.md), [docs/security.md](docs/security.md) and [services/iilp-gateway/README.md](services/iilp-gateway/README.md).
 
 ## License
 
