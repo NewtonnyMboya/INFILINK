@@ -58,3 +58,7 @@ For the deployed app, also register its exact HTTPS callback URI:
 `https://YOUR-WEB-HOST/api/auth/callback/keycloak`.
 
 Do not alter the existing `infilink` realm or `infilink-adnin-api` client. This change adds the Auth.js handler and sign-in screen; it does not create or modify Keycloak clients, configure client secrets, or prove that live sign-in succeeds. The dashboard remains a non-privileged scaffold until server-side organization membership and role authorization are implemented.
+
+## Validation
+
+Run `npm install`, `npm run lint` and `npm run build` from `apps/web/`. The repository CI workflow runs the lint and build checks for web changes.
