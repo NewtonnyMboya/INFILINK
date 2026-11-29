@@ -48,3 +48,9 @@ No license has been selected yet. All rights are reserved unless a license is ad
 - `docs/sentinel-security.md` — Sentinel security baseline.
 
 Sentinel is an initial implementation scaffold, not yet deployed or connected to live production services. See `services/sentinel/README.md` for run instructions and limitations.
+
+## INFILINK Web
+
+- `apps/web/` — Next.js App Router and TypeScript application foundation for the INFILINK commercial control plane.
+- Local setup and environment configuration: `apps/web/README.md`.
+- The initial UI shell and health endpoint are scaffolding only. Keycloak OIDC, tenant authorization, live gateway metrics, billing and production deployment must be configured and tested before use.
