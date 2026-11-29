@@ -2,6 +2,8 @@
 
 Independent infrastructure for the INFILINK platform and the International InfiLink Protocol (IILP).
 
+> **Canonical INFILINK ecosystem repository:** This repository is the system of record for all INFILINK applications, IILP services, SENTINEL security, integrations, infrastructure, documentation and releases. See [Ecosystem Repository Governance](docs/ecosystem-governance.md).
+
 ## Project goals
 
 - Provide a secure IILP gateway for authenticated partner-to-partner messaging.
