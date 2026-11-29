@@ -1,3 +1,5 @@
+import { auth, signIn, signOut } from "@/auth";
+
 const navigation = [
   { label: "Overview", icon: "◫", active: true },
   { label: "Organizations", icon: "▦" },
@@ -15,7 +17,15 @@ const metrics = [
   { label: "Security events", value: "—", note: "Sentinel monitoring", icon: "⬡" }
 ];
 
-export default function Home() {
+export default async function Home() {
+  const authConfigured = Boolean(
+    process.env.AUTH_SECRET &&
+    process.env.AUTH_KEYCLOAK_ID &&
+    process.env.AUTH_KEYCLOAK_SECRET &&
+    process.env.AUTH_KEYCLOAK_ISSUER
+  );
+  const session = authConfigured ? await auth() : null;
+
   return (
     <main className="app-shell">
       <aside className="sidebar">
@@ -36,19 +46,19 @@ export default function Home() {
         <div className="sidebar-bottom">
           <a className="nav-item" href="#settings"><span className="nav-icon">⚙</span>Settings</a>
           <div className="help-card"><div className="help-icon">?</div><strong>Need a hand?</strong><p>Explore the platform setup guide and integration documentation.</p><a href="https://github.com/NewtonnyMboya/INFILINK/tree/main/docs">View documentation ↗</a></div>
-          <div className="profile"><div className="profile-avatar">U</div><div><strong>Platform user</strong><small>Authentication pending</small></div><span className="profile-menu">•••</span></div>
+          <div className="profile"><div className="profile-avatar">{session?.user?.name?.slice(0, 1) ?? "U"}</div><div><strong>{session?.user?.name ?? "Platform user"}</strong><small>{session ? "Signed in with Keycloak" : authConfigured ? "Not signed in" : "Authentication setup required"}</small></div>{session ? <form action={async () => { "use server"; await signOut({ redirectTo: "/login" }); }}><button className="icon-button" type="submit" aria-label="Sign out">↪</button></form> : authConfigured ? <a className="text-link" href="/login">Sign in</a> : null}</div>
         </div>
       </aside>
 
       <section className="main-panel" id="overview">
         <header className="topbar">
           <div className="breadcrumb">Workspace <span>/</span> <strong>Overview</strong></div>
-          <div className="top-actions"><span className="environment"><i /> DEVELOPMENT</span><button className="icon-button" aria-label="Notifications">♧</button><div className="top-avatar">U</div></div>
+          <div className="top-actions"><span className="environment"><i /> DEVELOPMENT</span>{session ? <span className="updated">SIGNED IN</span> : <a className="text-link" href="/login">Sign in</a>}<div className="top-avatar">{session?.user?.name?.slice(0, 1) ?? "U"}</div></div>
         </header>
         <div className="content">
           <div className="welcome-row">
             <div><div className="eyebrow">YOUR CONTROL CENTER</div><h1>Good to see you.</h1><p className="subtitle">Your connected business infrastructure starts here.</p></div>
-            <button className="primary-button" disabled title="Organization onboarding will be enabled after authentication is configured">＋ Add organization</button>
+            <button className="primary-button" disabled title="Organization onboarding will be enabled after tenant authorization is implemented">＋ Add organization</button>
           </div>
 
           <div className="setup-banner">
@@ -73,7 +83,7 @@ export default function Home() {
             </section>
             <section className="panel-card activity-card">
               <div className="panel-heading"><div><h2>Service status</h2><p>Connection status is not yet verified.</p></div><span className="status-dot" /></div>
-              <div className="service-row"><span className="service-icon">ID</span><div><strong>Identity · Keycloak</strong><small>OIDC configuration pending</small></div><span className="status-pill">NOT CONNECTED</span></div>
+              <div className="service-row"><span className="service-icon">ID</span><div><strong>Identity · Keycloak</strong><small>{authConfigured ? "Auth.js configuration detected" : "OIDC configuration pending"}</small></div><span className="status-pill">{authConfigured ? (session ? "SIGNED IN" : "READY TO SIGN IN") : "NOT CONNECTED"}</span></div>
               <div className="service-row"><span className="service-icon">API</span><div><strong>IILP Gateway</strong><small>Gateway URL not verified</small></div><span className="status-pill">NOT CONNECTED</span></div>
               <div className="service-row"><span className="service-icon">S</span><div><strong>Sentinel</strong><small>Monitoring integration pending</small></div><span className="status-pill">NOT CONNECTED</span></div>
               <div className="activity-foot">No live service checks have been performed.</div>
