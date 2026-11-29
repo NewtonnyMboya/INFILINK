@@ -1,3 +1,8 @@
-import nextVitals from "eslint-config-next/core-web-vitals.js";
+import nextPlugin from "@next/eslint-plugin-next";
 
-export default [...nextVitals];
+export default [
+  {
+    plugins: { "@next/next": nextPlugin },
+    rules: nextPlugin.configs["core-web-vitals"].rules,
+  },
+];
