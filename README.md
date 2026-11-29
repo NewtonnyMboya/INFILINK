@@ -2,6 +2,8 @@
 
 Independent infrastructure for the INFILINK platform and the International InfiLink Protocol (IILP).
 
+> **Canonical INFILINK ecosystem repository:** This repository is the system of record for all INFILINK applications, IILP services, SENTINEL security, integrations, infrastructure, documentation and releases. See [Ecosystem Repository Governance](docs/ecosystem-governance.md).
+
 ## Project goals
 
 - Provide a secure IILP gateway for authenticated partner-to-partner messaging.
@@ -31,7 +33,7 @@ This repository is the initial project scaffold. It does not yet provide a produ
 
 ## Development
 
-See [docs/architecture.md](docs/architecture.md), [docs/platform-architecture.md](docs/platform-architecture.md), [docs/security.md](docs/security.md) and [services/iilp-gateway/README.md](services/iilp-gateway/README.md).
+See [docs/architecture.md](docs/architecture.md), [docs/security.md](docs/security.md) and [services/iilp-gateway/README.md](services/iilp-gateway/README.md).
 
 ## License
 
@@ -46,7 +48,6 @@ No license has been selected yet. All rights are reserved unless a license is ad
 - `docs/sentinel-security.md` — Sentinel security baseline.
 
 Sentinel is an initial implementation scaffold, not yet deployed or connected to live production services. See `services/sentinel/README.md` for run instructions and limitations.
-
 
 ## INFILINK Web
 
