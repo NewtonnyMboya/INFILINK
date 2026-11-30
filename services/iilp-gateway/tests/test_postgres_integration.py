@@ -21,6 +21,10 @@ def postgres_db(monkeypatch):
         pytest.skip("IILP_TEST_POSTGRES_URL is not configured")
     if database.psycopg is None:
         pytest.skip("psycopg is not installed")
+    from psycopg.conninfo import conninfo_to_dict
+    database_name = conninfo_to_dict(POSTGRES_URL).get("dbname", "")
+    if not database_name.endswith("_test"):
+        raise RuntimeError("IILP_TEST_POSTGRES_URL must target a dedicated *_test database")
     monkeypatch.setattr(database, "DATABASE_URL", POSTGRES_URL)
     monkeypatch.setattr(database, "IS_POSTGRES", True)
     database.init_db("unused-postgres-path")
@@ -36,6 +40,8 @@ def postgres_db(monkeypatch):
         yield partner_id
     finally:
         with database.connect_db("unused-postgres-path") as conn:
+            conn.execute("DELETE FROM audit_events WHERE partner_id = ?", (partner_id,))
+            conn.execute("DELETE FROM messages WHERE partner_id = ?", (partner_id,))
             conn.execute("DELETE FROM partners WHERE partner_id = ?", (partner_id,))
 
 
@@ -126,7 +132,7 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
             raw = json.dumps(body, separators=(",", ":")).encode()
             timestamp = str(int(time.time()))
             nonce = nonce or secrets.token_urlsafe(18)
-            canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+            canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + raw
             signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
             return client.post(
                 "/api/iilp/v1/partner/messages",
@@ -170,6 +176,17 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
         )
         assert any(event["event_type"] == "message.accepted" for event in audit.json()["events"])
 
+        revoked = client.post(
+            f"/api/iilp/v1/partners/{partner_a_id}/revoke",
+            headers=admin_headers,
+        )
+        assert revoked.status_code == 200
+        denied = client.get(
+            "/api/iilp/v1/partner/messages",
+            headers={"Authorization": "Bearer " + token_a},
+        )
+        assert denied.status_code == 401
+
 
 def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypatch):
     import hashlib
@@ -211,7 +228,7 @@ def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypa
             raw = json.dumps(body, separators=(",", ":")).encode()
             timestamp = str(int(time.time()))
             nonce = secrets.token_urlsafe(18)
-            canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+            canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + raw
             signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
             return client.post(
                 "/api/iilp/v1/partner/messages",
@@ -224,11 +241,20 @@ def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypa
                 },
             )
 
-        first = submit("pg-quota-first-" + uuid.uuid4().hex[:8])
-        second = submit("pg-quota-second-" + uuid.uuid4().hex[:8])
-        assert first.status_code == 201, first.text
-        assert second.status_code == 429
-        assert "daily message quota" in second.json()["detail"].lower()
+        fixed_now = datetime.now(timezone.utc)
+        monkeypatch.setattr(gateway, "utc_now", lambda: fixed_now)
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            responses = list(pool.map(
+                lambda index: submit(f"pg-quota-race-{index:04d}"),
+                range(12),
+            ))
+        statuses = [response.status_code for response in responses]
+        assert statuses.count(201) == 1, [response.text for response in responses]
+        assert statuses.count(429) == 11
+        assert all(
+            "daily message quota" in response.json()["detail"].lower()
+            for response in responses if response.status_code == 429
+        )
 
 
 def test_postgres_outbox_claims_are_unique_across_workers(postgres_db, monkeypatch):
@@ -312,3 +338,124 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     assert table["name"] is None
     assert versions == [1, 2, 3]
 
+
+
+def test_postgres_gateway_api_enforces_partner_rate_limit_concurrently(postgres_db, monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    import secrets
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+
+    from fastapi.testclient import TestClient
+    import app as gateway
+
+    monkeypatch.setattr(gateway, "ADMIN_KEY", "A" * 48)
+    monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
+    monkeypatch.setattr(gateway, "DB_PATH", "unused-postgres-path")
+    fixed_now = datetime.now(timezone.utc)
+    monkeypatch.setattr(gateway, "utc_now", lambda: fixed_now)
+
+    with TestClient(gateway.app) as client:
+        registered = client.post(
+            "/api/iilp/v1/partners",
+            headers={"Authorization": "Bearer " + "A" * 48},
+            json={
+                "partner_id": "pg-rate-race-" + uuid.uuid4().hex[:12],
+                "display_name": "PostgreSQL Rate Race",
+                "rate_limit_per_minute": 1,
+                "daily_quota": 100,
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        token = registered.json()["api_token"]
+
+        def submit(index):
+            body = {
+                "messageId": f"pg-rate-race-{index:04d}",
+                "destination": "infilink-core",
+                "messageType": "rate.test",
+                "timestamp": fixed_now.isoformat(),
+                "payload": {},
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = secrets.token_urlsafe(18)
+            canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + raw
+            signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
+            return client.post(
+                "/api/iilp/v1/partner/messages",
+                content=raw,
+                headers={
+                    "Authorization": "Bearer " + token,
+                    "X-IILP-Timestamp": timestamp,
+                    "X-IILP-Nonce": nonce,
+                    "X-IILP-Signature": signature,
+                },
+            )
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            responses = list(pool.map(submit, range(12)))
+        statuses = [response.status_code for response in responses]
+        assert statuses.count(201) == 1, [response.text for response in responses]
+        assert statuses.count(429) == 11
+        assert all(
+            "rate limit" in response.json()["detail"].lower()
+            for response in responses if response.status_code == 429
+        )
+
+
+def test_postgres_outbox_fences_expired_worker_acknowledgements(postgres_db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import delivery_worker
+
+    monkeypatch.setattr(delivery_worker, "IS_POSTGRES", True)
+    now = datetime.now(timezone.utc).isoformat()
+    message_id = "pg-fence-" + uuid.uuid4().hex[:16]
+    with database.connect_db("unused-postgres-path") as conn:
+        conn.execute(
+            """INSERT INTO messages
+               (partner_id, message_id, destination, message_type, timestamp, payload_json, received_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (postgres_db, message_id, "test-sink", "fence.test", now, "{}", now),
+        )
+        conn.execute(
+            """INSERT INTO delivery_jobs
+               (partner_id, message_id, status, attempt_count, available_at, created_at, updated_at)
+               VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
+            (postgres_db, message_id, now, now, now),
+        )
+
+    first = delivery_worker.claim_one()
+    assert first and first["lease_token"]
+    assert delivery_worker.renew_lease(first["job_id"], first["lease_token"])
+
+    with database.connect_db("unused-postgres-path") as conn:
+        conn.execute(
+            "UPDATE delivery_jobs SET lease_expires_at=? WHERE id=?",
+            ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), first["job_id"]),
+        )
+    second = delivery_worker.claim_one()
+    assert second and second["lease_token"] != first["lease_token"]
+    assert not delivery_worker.renew_lease(first["job_id"], first["lease_token"])
+    assert not delivery_worker._mark_delivered(first)
+
+    with database.connect_db("unused-postgres-path") as conn:
+        row = conn.execute(
+            "SELECT status, lease_token, attempt_count FROM delivery_jobs WHERE id=?",
+            (first["job_id"],),
+        ).fetchone()
+    assert row["status"] == "processing"
+    assert row["lease_token"] == second["lease_token"]
+    assert row["attempt_count"] == 2
+
+
+def test_postgres_migration_runner_rejects_version_gaps(postgres_db):
+    with database.connect_db("unused-postgres-path") as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 3")
+
+    with pytest.raises(RuntimeError, match="Missing migration 3"):
+        with database.connect_db("unused-postgres-path") as conn:
+            database.apply_migrations(conn, ((4, "gap", lambda conn: None),))

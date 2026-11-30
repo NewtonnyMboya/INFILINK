@@ -424,6 +424,9 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "IS_POSTGRES", False)
     monkeypatch.setattr(database, "DATABASE_URL", "")
     database.init_db(db_path)
+    # Simulate a database where migration 3 was not recorded/applied.
+    with database.connect_db(db_path) as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 3")
     with pytest.raises(RuntimeError, match="Missing migration 3"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(conn, ((4, "gap", lambda conn: None),))

@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -35,10 +36,17 @@ TOKEN_PEPPER = os.getenv("IILP_TOKEN_PEPPER", "")
 DEFAULT_RATE_LIMIT = int(os.getenv("IILP_RATE_LIMIT_PER_MINUTE", "60"))
 DEFAULT_DAILY_QUOTA = int(os.getenv("IILP_DAILY_MESSAGE_QUOTA", "10000"))
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
 app = FastAPI(
     title="INFILINK IILP Gateway",
     version=APP_VERSION,
     description="Partner-authenticated message gateway for the IILP protocol.",
+    lifespan=lifespan,
 )
 
 
@@ -48,11 +56,6 @@ def connect_db():
 
 def init_db() -> None:
     database_init_db(DB_PATH)
-
-
-@app.on_event("startup")
-def startup() -> None:
-    init_db()
 
 
 def utc_now() -> datetime:

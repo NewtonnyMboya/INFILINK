@@ -12,43 +12,15 @@ on:
       - '.github/workflows/iilp-gateway.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   sqlite-tests:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: services/iilp-gateway
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: pip install -r requirements-dev.txt
-      - run: python -m pytest -q tests
-
-  postgres-tests:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: iilp_test
-          POSTGRES_PASSWORD: iilp_test_password
-          POSTGRES_DB: iilp_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U iilp_test -d iilp_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    defaults:
-      run:
-        working-directory: services/iilp-gateway
-    env:
-      IILP_DATABASE_URL: postgresql://iilp_test:iilp_test_password@localhost:5432/iilp_test
-      IILP_ADMIN_KEY: ci-test-admin-key-012345678901234567890123
-      IILP_TOKEN_PEPPER: ci-test-token-pepper-012345678901234567890123
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

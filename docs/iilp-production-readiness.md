@@ -30,6 +30,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 - Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback, concurrent increments, partner registration, signed message submission, nonce replay rejection, duplicate message rejection, partner-scoped retrieval, outbox enqueue, audit writes, daily quota enforcement and unique concurrent outbox claims.
 - Exercise partner registration, token revocation, message insertion, duplicate rejection, nonce replay rejection, retrieval isolation, quotas and audit writes against PostgreSQL.
 - Maintain a schema migration registry on both SQLite and PostgreSQL. Version 1 records adoption of the existing idempotently bootstrapped schema; version 2 adds explicit delivery-job lease expiry, and version 3 adds per-claim fencing tokens plus a lease-expiry lookup index. Delivery workers renew leases during long-running adapter calls; completion and retry updates are conditional on the current claim token, preventing an expired worker from overwriting a reclaimed job. The runner applies ordered forward migrations atomically, serializes PostgreSQL startup with an advisory transaction lock and SQLite startup with an immediate write transaction, and rejects version gaps or databases newer than the code. Migration failures must roll back DDL and registry updates.
+- Current schema migrations run during gateway startup and therefore require DDL privileges on the configured database role. Before production, split operator/migration credentials from the runtime database identity, or document and approve the remaining DDL privilege as an explicit risk; do not describe the current role as DML-only least privilege.
 - Define and test a SQLite-to-PostgreSQL migration/export-import procedure if any local data must be retained. Do not assume the application migrates existing SQLite records automatically.
 - Perform a restore into a separate database and verify row counts, foreign keys, message ownership and outbox consistency before release.
 - Define recovery-point and recovery-time objectives and record the restore evidence.
@@ -39,7 +40,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 - Publish a versioned IILP envelope and compatibility policy; validate requests against the contract and reject unknown fields.
 - Enforce authenticated partner identity independently of the envelope's informational `source` field.
 - Require HMAC request signatures, bounded timestamps, one-time nonces, idempotent message IDs and partner-scoped reads.
-- Use the database-backed atomic partner usage counters for shared fixed-window per-minute and daily quotas; the counters are shared across gateway replicas and the usage reservation is committed with message/outbox insertion. SQLite concurrency coverage exists, and PostgreSQL counter integration tests are now wired into GitHub Actions; require a successful PostgreSQL workflow run and full API-level concurrency coverage before running multiple production replicas.
+- Use the database-backed atomic partner usage counters for shared fixed-window per-minute and daily quotas; the counters are shared across gateway replicas and the usage reservation is committed with message/outbox insertion. SQLite concurrency coverage exists, and PostgreSQL counter integration tests are now wired into GitHub Actions; require a successful PostgreSQL workflow run and API-level concurrent quota tests before running multiple production replicas.
 - Add destination allowlists and message-type authorization per partner. Never allow an arbitrary client-supplied destination to become an unrestricted outbound URL.
 - Enforce request and response timeouts, connection limits, payload limits and safe error handling.
 - Review audit event content and retention; never record credentials or full sensitive payloads.
@@ -65,12 +66,12 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 
 ## 7. Release decision
 
-Production launch is blocked until every applicable gate above has an owner, test evidence and explicit approval. In particular, the current repository scaffold does not establish that a production PostgreSQL service has been validated, that shared rate limits are concurrency-safe, that a downstream delivery adapter exists, or that a financial provider is connected. Do not advertise live bank connectivity or end-to-end delivery until those capabilities have been implemented and verified.
+Production launch is blocked until every applicable gate above has an owner, test evidence and explicit approval. The repository now includes ordered SQLite/PostgreSQL schema migrations, PostgreSQL 16 integration CI, atomic per-partner quota counters, concurrent outbox-claim tests and claim-token fencing. Production acceptance still requires a successful GitHub PostgreSQL workflow run, managed database backup/restore and TLS evidence, load/soak tests, global/edge abuse controls, an approved downstream delivery adapter and financial-provider connectivity. Do not advertise live bank connectivity or end-to-end delivery until those capabilities have been implemented and verified.
 
 ## 8. First production validation sequence
 
 1. Obtain a successful run of the new PostgreSQL GitHub Actions workflow and fix any PostgreSQL-specific failures.
-2. Extend PostgreSQL integration coverage to concurrent outbox claims, partner revocation, rate-limit races and the remaining gateway operations.
+2. Extend PostgreSQL integration coverage to remaining gateway operations; partner revocation, concurrent outbox claims, quota races and worker lease fencing are now covered.
 3. Continue adding immutable, ordered forward migrations; test each schema change against fresh installs, repeat upgrades, legacy adoption and rollback/recovery on both database backends.
 4. Build and test one non-financial HTTPS adapter against a controlled test receiver.
 5. Add metrics, alerting, backup/restore evidence and deployment rollback.
