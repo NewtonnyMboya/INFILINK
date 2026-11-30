@@ -27,7 +27,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 ## 3. Database and recovery gates
 
 - Provision PostgreSQL with encryption in transit, private networking, automated backups and point-in-time recovery.
-- Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its current tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback and concurrent increments; extend coverage to the complete gateway API, constraints, indexes and concurrent outbox claims before release.
+- Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback, concurrent increments, partner registration, signed message submission, nonce replay rejection, duplicate message rejection, partner-scoped retrieval, outbox enqueue, audit writes and daily quota enforcement. Extend coverage to concurrent outbox claims and remaining gateway operations before release.
 - Exercise partner registration, token revocation, message insertion, duplicate rejection, nonce replay rejection, retrieval isolation, quotas and audit writes against PostgreSQL.
 - Define and test a SQLite-to-PostgreSQL migration/export-import procedure if any local data must be retained. Do not assume the application migrates existing SQLite records automatically.
 - Perform a restore into a separate database and verify row counts, foreign keys, message ownership and outbox consistency before release.
@@ -69,7 +69,7 @@ Production launch is blocked until every applicable gate above has an owner, tes
 ## 8. First production validation sequence
 
 1. Obtain a successful run of the new PostgreSQL GitHub Actions workflow and fix any PostgreSQL-specific failures.
-2. Extend PostgreSQL integration coverage to partner registration, signed message submission, nonce replay protection, quota enforcement, audit writes and concurrent outbox claims.
+2. Extend PostgreSQL integration coverage to concurrent outbox claims, partner revocation, rate-limit races and the remaining gateway operations.
 3. Introduce a reviewed, versioned migration process for both supported database backends and test upgrades from existing installations.
 4. Build and test one non-financial HTTPS adapter against a controlled test receiver.
 5. Add metrics, alerting, backup/restore evidence and deployment rollback.
