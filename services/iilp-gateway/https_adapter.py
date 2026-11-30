@@ -95,12 +95,16 @@ def send_delivery(job: dict) -> dict:
     if not isinstance(endpoint, str):
         raise AdapterConfigurationError("No HTTPS endpoint is configured for this destination")
     parsed = urlsplit(endpoint)
+    try:
+        endpoint_port = parsed.port
+    except ValueError as exc:
+        raise AdapterConfigurationError("Destination URL contains an invalid port") from exc
     if (
         parsed.scheme != "https"
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.port not in (None, 443)
+        or endpoint_port not in (None, 443)
         or parsed.fragment
     ):
         raise AdapterConfigurationError("Destination must be a credential-free HTTPS URL on port 443")
@@ -112,7 +116,10 @@ def send_delivery(job: dict) -> dict:
     host = parsed.hostname.lower().rstrip(".")
     if not allowed_hosts or host not in allowed_hosts:
         raise AdapterConfigurationError("Destination hostname is not on the deployment allowlist")
-    timeout = float(os.environ.get("IILP_DELIVERY_HTTP_TIMEOUT_SECONDS", "10"))
+    try:
+        timeout = float(os.environ.get("IILP_DELIVERY_HTTP_TIMEOUT_SECONDS", "10"))
+    except ValueError as exc:
+        raise AdapterConfigurationError("HTTPS timeout must be numeric") from exc
     if not 1 <= timeout <= 60:
         raise AdapterConfigurationError("HTTPS timeout must be between 1 and 60 seconds")
 
