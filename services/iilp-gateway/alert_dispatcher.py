@@ -19,7 +19,7 @@ from email.message import EmailMessage
 from urllib.parse import urlsplit
 
 import app as gateway
-from database import IS_POSTGRES
+import database
 from https_adapter import _post_https
 
 MAX_ATTEMPTS = max(1, int(os.getenv("IILP_ALERT_MAX_ATTEMPTS", "8")))
@@ -80,7 +80,7 @@ def synchronize_alerts(alerts: list[dict]) -> dict[str, int]:
     fired = 0
     resolved = 0
     with gateway.connect_db() as conn:
-        if IS_POSTGRES:
+        if database.IS_POSTGRES:
             conn.execute("SELECT pg_advisory_xact_lock(?)", (814731902615,))
         else:
             conn.execute("BEGIN IMMEDIATE")
