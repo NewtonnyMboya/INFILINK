@@ -409,22 +409,22 @@ async def submit_message(
                         daily_limited = True
                     else:
                         conn.execute(
-                        """INSERT INTO messages
-                           (partner_id, message_id, destination, message_type, timestamp,
-                            payload_json, received_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            partner["partner_id"], body.messageId, body.destination,
-                            body.messageType, timestamp.astimezone(timezone.utc).isoformat(),
-                            payload_json, received_at,
-                        ),
-                    )
-                    conn.execute(
-                        """INSERT INTO delivery_jobs
-                           (partner_id, message_id, status, attempt_count, available_at, created_at, updated_at)
-                           VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
-                        (partner["partner_id"], body.messageId, received_at, received_at, received_at),
-                    )
+                            """INSERT INTO messages
+                               (partner_id, message_id, destination, message_type, timestamp,
+                                payload_json, received_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                partner["partner_id"], body.messageId, body.destination,
+                                body.messageType, timestamp.astimezone(timezone.utc).isoformat(),
+                                payload_json, received_at,
+                            ),
+                        )
+                        conn.execute(
+                            """INSERT INTO delivery_jobs
+                               (partner_id, message_id, status, attempt_count, available_at, created_at, updated_at)
+                               VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
+                            (partner["partner_id"], body.messageId, received_at, received_at, received_at),
+                        )
     except INTEGRITY_ERRORS:
         audit_event(partner["partner_id"], "message.accepted", "duplicate", "Duplicate message identifier")
         raise HTTPException(status_code=409, detail="Duplicate messageId for this partner.")
