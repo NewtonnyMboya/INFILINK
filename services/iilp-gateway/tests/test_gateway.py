@@ -256,6 +256,72 @@ def test_delivery_worker_retries_failed_delivery(tmp_path, monkeypatch):
     assert job["last_error"] == "TimeoutError: delivery adapter failed"
 
 
+
+def test_delivery_worker_fences_reclaimed_job_and_renews_lease(tmp_path, monkeypatch):
+    import delivery_worker
+    from datetime import timedelta
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-fence", "Fencing Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "fence-message-001",
+        "destination": "approved-adapter",
+        "messageType": "test.event",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"safe": True},
+    })
+    assert accepted.status_code == 201
+
+    first = delivery_worker.claim_one()
+    assert first and first["lease_token"]
+    assert delivery_worker.renew_lease(first["job_id"], first["lease_token"])
+
+    with gateway.connect_db() as conn:
+        conn.execute(
+            "UPDATE delivery_jobs SET lease_expires_at=? WHERE id=?",
+            ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), first["job_id"]),
+        )
+    second = delivery_worker.claim_one()
+    assert second and second["lease_token"] != first["lease_token"]
+    assert not delivery_worker.renew_lease(first["job_id"], first["lease_token"])
+    assert not delivery_worker._mark_delivered(first)
+
+    with gateway.connect_db() as conn:
+        row = conn.execute(
+            "SELECT status, lease_token, attempt_count FROM delivery_jobs WHERE id=?",
+            (first["job_id"],),
+        ).fetchone()
+    assert row["status"] == "processing"
+    assert row["lease_token"] == second["lease_token"]
+    assert row["attempt_count"] == 2
+
+
+def test_delivery_worker_recovers_expired_claim_after_worker_crash(tmp_path, monkeypatch):
+    import delivery_worker
+    from datetime import timedelta
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-crash", "Crash Recovery Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "crash-message-001",
+        "destination": "approved-adapter",
+        "messageType": "test.event",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"safe": True},
+    })
+    assert accepted.status_code == 201
+
+    abandoned = delivery_worker.claim_one()
+    with gateway.connect_db() as conn:
+        conn.execute(
+            "UPDATE delivery_jobs SET lease_expires_at=? WHERE id=?",
+            ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), abandoned["job_id"]),
+        )
+    recovered = delivery_worker.claim_one()
+    assert recovered["job_id"] == abandoned["job_id"]
+    assert recovered["attempt"] == abandoned["attempt"] + 1
+    assert recovered["lease_token"] != abandoned["lease_token"]
+
 def test_usage_counter_is_atomic_under_concurrent_writers(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -291,6 +357,7 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
     assert [(row["version"], row["name"]) for row in rows] == [
         (1, "baseline_existing_schema"),
         (2, "delivery_job_explicit_lease"),
+        (3, "delivery_job_claim_fencing"),
     ]
 
 
