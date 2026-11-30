@@ -30,14 +30,14 @@ def stamp(value):
 def claim_one():
     """Atomically lease one ready job; safe against two local workers racing."""
     current = now()
-    stale_before = stamp(current - timedelta(seconds=LEASE_SECONDS))
+    lease_expiry = stamp(current + timedelta(seconds=LEASE_SECONDS))
     with gateway.connect_db() as conn:
         if not IS_POSTGRES:
             conn.execute("BEGIN IMMEDIATE")
         query = """SELECT id, partner_id, message_id, attempt_count
                    FROM delivery_jobs
                    WHERE (status='pending' AND available_at<=?)
-                      OR (status='processing' AND updated_at<=?)
+                      OR (status='processing' AND lease_expires_at<=?)
                    ORDER BY id LIMIT 1"""
         if IS_POSTGRES:
             query += " FOR UPDATE SKIP LOCKED"
@@ -47,9 +47,9 @@ def claim_one():
         attempt = row["attempt_count"] + 1
         conn.execute(
             """UPDATE delivery_jobs
-               SET status='processing', attempt_count=?, updated_at=?
+               SET status='processing', attempt_count=?, updated_at=?, lease_expires_at=?
                WHERE id=?""",
-            (attempt, stamp(current), row["id"]),
+            (attempt, stamp(current), lease_expiry, row["id"]),
         )
         message = conn.execute(
             """SELECT destination, message_type, timestamp, payload_json
@@ -90,7 +90,7 @@ def process_one(sender: Callable[[dict], None]) -> bool:
         with gateway.connect_db() as conn:
             conn.execute(
                 """UPDATE delivery_jobs
-                   SET status=?, available_at=?, last_error=?, updated_at=?
+                   SET status=?, available_at=?, last_error=?, updated_at=?, lease_expires_at=NULL
                    WHERE id=? AND status='processing'""",
                 (state, available, error, current, job["job_id"]),
             )
@@ -100,7 +100,7 @@ def process_one(sender: Callable[[dict], None]) -> bool:
     with gateway.connect_db() as conn:
         conn.execute(
             """UPDATE delivery_jobs
-               SET status='delivered', last_error=NULL, updated_at=?
+               SET status='delivered', last_error=NULL, updated_at=?, lease_expires_at=NULL
                WHERE id=? AND status='processing'""",
             (current, job["job_id"]),
         )
