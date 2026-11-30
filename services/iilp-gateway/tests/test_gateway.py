@@ -526,3 +526,60 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Missing migration 6"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(conn, ((7, "gap", lambda conn: None),))
+
+
+
+def test_iilp_to_https_adapter_to_worker_delivery_cycle(tmp_path, monkeypatch):
+    """Exercise API enqueue, worker claim, adapter contract and correlated receiver ack."""
+    import https_adapter
+    import delivery_worker
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-e2e", "End-to-end Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "e2e-message-001",
+        "destination": "approved-adapter",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"invoiceId": "INV-E2E"},
+    })
+    assert accepted.status_code == 201
+
+    monkeypatch.setenv(
+        "IILP_DESTINATION_ENDPOINTS",
+        json.dumps({"approved-adapter": "https://receiver.example.test/iilp/messages"}),
+    )
+    monkeypatch.setenv("IILP_ALLOWED_DESTINATION_HOSTS", "receiver.example.test")
+    monkeypatch.setenv("IILP_DELIVERY_HTTP_TIMEOUT_SECONDS", "5")
+    received = []
+
+    def controlled_receiver(url, body, headers, timeout):
+        request = json.loads(body)
+        received.append((url, request, headers, timeout))
+        return 200, json.dumps({
+            "messageId": request["messageId"],
+            "status": "delivered",
+        }).encode("utf-8")
+
+    monkeypatch.setattr(https_adapter, "_post_https", controlled_receiver)
+    assert delivery_worker.process_one(https_adapter.send_delivery)
+
+    assert len(received) == 1
+    url, request, headers, timeout = received[0]
+    assert url == "https://receiver.example.test/iilp/messages"
+    assert request["messageId"] == "e2e-message-001"
+    assert request["partnerId"] == "partner-e2e"
+    assert request["messageType"] == "invoice.created"
+    assert request["payload"] == {"invoiceId": "INV-E2E"}
+    assert headers["X-IILP-Message-ID"] == "e2e-message-001"
+    assert headers["Idempotency-Key"]
+    assert timeout == 5
+
+    jobs = client.get(
+        "/api/iilp/v1/delivery-jobs?status=delivered",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    )
+    assert jobs.status_code == 200
+    assert len(jobs.json()["jobs"]) == 1
+    assert jobs.json()["jobs"][0]["message_id"] == "e2e-message-001"
+    assert jobs.json()["jobs"][0]["status"] == "delivered"
