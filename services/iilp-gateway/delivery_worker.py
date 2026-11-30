@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -16,7 +18,8 @@ import app as gateway
 from database import IS_POSTGRES
 
 MAX_ATTEMPTS = int(os.getenv("IILP_DELIVERY_MAX_ATTEMPTS", "8"))
-LEASE_SECONDS = int(os.getenv("IILP_DELIVERY_LEASE_SECONDS", "300"))
+LEASE_SECONDS = max(3, int(os.getenv("IILP_DELIVERY_LEASE_SECONDS", "300")))
+HEARTBEAT_SECONDS = max(1, LEASE_SECONDS / 3)
 
 
 def now():
@@ -28,9 +31,10 @@ def stamp(value):
 
 
 def claim_one():
-    """Atomically lease one ready job; safe against two local workers racing."""
+    """Atomically lease one ready job with a unique fencing token."""
     current = now()
     lease_expiry = stamp(current + timedelta(seconds=LEASE_SECONDS))
+    lease_token = uuid.uuid4().hex
     with gateway.connect_db() as conn:
         if not IS_POSTGRES:
             conn.execute("BEGIN IMMEDIATE")
@@ -47,9 +51,10 @@ def claim_one():
         attempt = row["attempt_count"] + 1
         conn.execute(
             """UPDATE delivery_jobs
-               SET status='processing', attempt_count=?, updated_at=?, lease_expires_at=?
+               SET status='processing', attempt_count=?, updated_at=?,
+                   lease_expires_at=?, lease_token=?
                WHERE id=?""",
-            (attempt, stamp(current), lease_expiry, row["id"]),
+            (attempt, stamp(current), lease_expiry, lease_token, row["id"]),
         )
         message = conn.execute(
             """SELECT destination, message_type, timestamp, payload_json
@@ -59,58 +64,101 @@ def claim_one():
     if message is None:
         raise RuntimeError("Outbox job references a missing message")
     return {
-        "job_id": row["id"],
-        "partner_id": row["partner_id"],
-        "message_id": row["message_id"],
-        "attempt": attempt,
-        "destination": message["destination"],
-        "message_type": message["message_type"],
-        "timestamp": message["timestamp"],
+        "job_id": row["id"], "partner_id": row["partner_id"],
+        "message_id": row["message_id"], "attempt": attempt,
+        "lease_token": lease_token, "destination": message["destination"],
+        "message_type": message["message_type"], "timestamp": message["timestamp"],
         "payload": json.loads(message["payload_json"]),
     }
 
 
+def renew_lease(job_id: int, lease_token: str) -> bool:
+    """Extend a lease only while this worker still owns its claim."""
+    current = now()
+    with gateway.connect_db() as conn:
+        cursor = conn.execute(
+            """UPDATE delivery_jobs SET lease_expires_at=?, updated_at=?
+               WHERE id=? AND status='processing' AND lease_token=?""",
+            (stamp(current + timedelta(seconds=LEASE_SECONDS)), stamp(current),
+             job_id, lease_token),
+        )
+        return cursor.rowcount == 1
+
+
+def _mark_delivered(job: dict) -> bool:
+    current = stamp(now())
+    with gateway.connect_db() as conn:
+        cursor = conn.execute(
+            """UPDATE delivery_jobs
+               SET status='delivered', last_error=NULL, updated_at=?,
+                   lease_expires_at=NULL, lease_token=NULL
+               WHERE id=? AND status='processing' AND lease_token=?""",
+            (current, job["job_id"], job["lease_token"]),
+        )
+    if cursor.rowcount != 1:
+        return False
+    gateway.audit_event(job["partner_id"], "delivery.attempt", "delivered",
+                        "Downstream adapter acknowledged delivery")
+    return True
+
+
+def _mark_failure(job: dict, exc: Exception) -> bool:
+    current = stamp(now())
+    error = f"{type(exc).__name__}: delivery adapter failed"[:240]
+    if job["attempt"] >= MAX_ATTEMPTS:
+        state, available = "failed", current
+    else:
+        state = "pending"
+        delay = min(3600, 5 * (2 ** (job["attempt"] - 1)))
+        available = stamp(now() + timedelta(seconds=delay))
+    with gateway.connect_db() as conn:
+        cursor = conn.execute(
+            """UPDATE delivery_jobs
+               SET status=?, available_at=?, last_error=?, updated_at=?,
+                   lease_expires_at=NULL, lease_token=NULL
+               WHERE id=? AND status='processing' AND lease_token=?""",
+            (state, available, error, current, job["job_id"], job["lease_token"]),
+        )
+    if cursor.rowcount != 1:
+        return False
+    gateway.audit_event(job["partner_id"], "delivery.attempt", state, error)
+    return True
+
+
 def process_one(sender: Callable[[dict], None]) -> bool:
-    """Deliver one job. sender must raise on any non-acknowledged delivery."""
+    """Deliver one job, renewing its lease and fencing stale acknowledgements."""
     job = claim_one()
     if job is None:
         return False
-    current = stamp(now())
+    stop_heartbeat = threading.Event()
+
+    def heartbeat():
+        while not stop_heartbeat.wait(HEARTBEAT_SECONDS):
+            try:
+                if not renew_lease(job["job_id"], job["lease_token"]):
+                    return
+            except Exception:
+                # Final fenced updates still prevent stale state transitions.
+                return
+
+    thread = threading.Thread(target=heartbeat, name="iilp-lease-heartbeat", daemon=True)
+    thread.start()
     try:
         sender(job)
     except Exception as exc:
-        error = f"{type(exc).__name__}: delivery adapter failed"[:240]
-        if job["attempt"] >= MAX_ATTEMPTS:
-            state = "failed"
-            available = current
-        else:
-            state = "pending"
-            delay = min(3600, 5 * (2 ** (job["attempt"] - 1)))
-            available = stamp(now() + timedelta(seconds=delay))
-        with gateway.connect_db() as conn:
-            conn.execute(
-                """UPDATE delivery_jobs
-                   SET status=?, available_at=?, last_error=?, updated_at=?, lease_expires_at=NULL
-                   WHERE id=? AND status='processing'""",
-                (state, available, error, current, job["job_id"]),
-            )
-        gateway.audit_event(job["partner_id"], "delivery.attempt", state, error)
+        stop_heartbeat.set()
+        thread.join(timeout=max(1, HEARTBEAT_SECONDS + 1))
+        _mark_failure(job, exc)
         return True
-
-    with gateway.connect_db() as conn:
-        conn.execute(
-            """UPDATE delivery_jobs
-               SET status='delivered', last_error=NULL, updated_at=?, lease_expires_at=NULL
-               WHERE id=? AND status='processing'""",
-            (current, job["job_id"]),
-        )
-    gateway.audit_event(job["partner_id"], "delivery.attempt", "delivered", "Downstream adapter acknowledged delivery")
+    finally:
+        stop_heartbeat.set()
+        thread.join(timeout=max(1, HEARTBEAT_SECONDS + 1))
+    _mark_delivered(job)
     return True
 
 
 def main():
     import importlib
-
     adapter = os.getenv("IILP_DELIVERY_ADAPTER", "")
     if ":" not in adapter:
         raise SystemExit("Set IILP_DELIVERY_ADAPTER=module:function to an approved HTTPS delivery adapter.")
