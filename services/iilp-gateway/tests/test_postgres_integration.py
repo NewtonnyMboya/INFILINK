@@ -262,3 +262,15 @@ def test_postgres_outbox_claims_are_unique_across_workers(postgres_db, monkeypat
     claimed_ids = [job["job_id"] for job in claims if job is not None]
     assert len(claimed_ids) == expected
     assert len(set(claimed_ids)) == expected
+
+
+
+def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
+    with database.connect_db("unused-postgres-path") as conn:
+        rows = conn.execute(
+            "SELECT version, name FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    assert any(
+        row["version"] == 1 and row["name"] == "baseline_existing_schema"
+        for row in rows
+    )
