@@ -754,6 +754,12 @@ def test_iilp_worker_retries_when_tls_hostname_verification_fails(tmp_path, monk
 def _enqueue_resilience_test_message(tmp_path, monkeypatch, partner_id, message_id):
     import delivery_worker
 
+    monkeypatch.setenv(
+        "IILP_DESTINATION_ENDPOINTS",
+        json.dumps({"approved-adapter": "https://receiver.example.test/iilp/messages"}),
+    )
+    monkeypatch.setenv("IILP_ALLOWED_DESTINATION_HOSTS", "receiver.example.test")
+    monkeypatch.setenv("IILP_DELIVERY_HTTP_TIMEOUT_SECONDS", "5")
     client = setup_client(tmp_path, monkeypatch)
     token = register(client, partner_id, "Resilience Test Partner")
     accepted = signed_post(client, token, {
