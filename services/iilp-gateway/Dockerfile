@@ -3,7 +3,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py .
+COPY *.py .
 RUN useradd --create-home --uid 10001 appuser && mkdir -p /data && chown appuser:appuser /data
 USER appuser
 ENV IILP_DB_PATH=/data/iilp.sqlite3
