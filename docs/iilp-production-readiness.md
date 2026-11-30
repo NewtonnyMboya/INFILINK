@@ -60,7 +60,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 - Export structured logs, request metrics, queue depth, oldest pending-job age, delivery latency, retry counts, authentication failures and database health. The admin-only operations metrics endpoint reports queue counts, oldest pending age, retry volume, average delivery latency and worker heartbeat records.
 - Monitor worker heartbeat freshness against an operational threshold; a persisted `stopped` record is not a substitute for a live process monitor.
 - Use `/health` for process liveness and `/ready` for database-backed readiness. Configure the orchestrator to stop routing traffic when readiness fails.
-- Permit operators to requeue only permanently failed delivery jobs through the authenticated retry endpoint; record every manual retry in the audit log.
+- Permit operators to requeue only permanently failed delivery jobs through the authenticated retry endpoint; the manual retry starts a fresh attempt budget and every action is recorded in the audit log.
 - Alert on sustained 5xx responses, elevated 401/403/429 rates, queue growth, failed jobs, database exhaustion and backup failures.
 - Configure log redaction, access controls, retention and time synchronization.
 - Document operator access, incident response, credential rotation, partner suspension, backup restoration and deployment rollback.
