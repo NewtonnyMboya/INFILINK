@@ -206,9 +206,10 @@ def _migration_add_alert_notification_outbox(conn) -> None:
             resolved_at TEXT
         )"""
     )
+    id_column = "BIGSERIAL PRIMARY KEY" if IS_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
     conn.execute(
-        """CREATE TABLE IF NOT EXISTS alert_notification_jobs (
-            id BIGSERIAL PRIMARY KEY,
+        f"""CREATE TABLE IF NOT EXISTS alert_notification_jobs (
+            id {id_column},
             alert_code TEXT NOT NULL REFERENCES operations_alert_states(alert_code),
             transition_version INTEGER NOT NULL,
             event_type TEXT NOT NULL CHECK(event_type IN ('firing','resolved')),
