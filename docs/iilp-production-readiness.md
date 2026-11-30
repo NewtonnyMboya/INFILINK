@@ -27,7 +27,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 ## 3. Database and recovery gates
 
 - Provision PostgreSQL with encryption in transit, private networking, automated backups and point-in-time recovery.
-- Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback, concurrent increments, partner registration, signed message submission, nonce replay rejection, duplicate message rejection, partner-scoped retrieval, outbox enqueue, audit writes and daily quota enforcement. Extend coverage to concurrent outbox claims and remaining gateway operations before release.
+- Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback, concurrent increments, partner registration, signed message submission, nonce replay rejection, duplicate message rejection, partner-scoped retrieval, outbox enqueue, audit writes, daily quota enforcement and unique concurrent outbox claims.
 - Exercise partner registration, token revocation, message insertion, duplicate rejection, nonce replay rejection, retrieval isolation, quotas and audit writes against PostgreSQL.
 - Define and test a SQLite-to-PostgreSQL migration/export-import procedure if any local data must be retained. Do not assume the application migrates existing SQLite records automatically.
 - Perform a restore into a separate database and verify row counts, foreign keys, message ownership and outbox consistency before release.
