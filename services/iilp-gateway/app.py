@@ -323,6 +323,35 @@ def operations_metrics() -> dict[str, Any]:
     }
 
 
+@app.post("/api/iilp/v1/operations/alerts/synchronize", dependencies=[Depends(require_admin)])
+def synchronize_operational_alerts() -> dict[str, int]:
+    """Persist current alert firing/resolution transitions and enqueue notifications."""
+    from alert_dispatcher import synchronize_alerts
+
+    metrics = operations_metrics()
+    return synchronize_alerts(metrics["alerts"])
+
+
+@app.get("/api/iilp/v1/operations/alerts", dependencies=[Depends(require_admin)])
+def operational_alert_history() -> dict[str, list[dict[str, Any]]]:
+    """Expose alert lifecycle and notification delivery state, never credentials."""
+    with connect_db() as conn:
+        states = conn.execute(
+            """SELECT alert_code, severity, message, active, transition_version,
+                      first_seen_at, last_seen_at, resolved_at
+               FROM operations_alert_states ORDER BY active DESC, last_seen_at DESC"""
+        ).fetchall()
+        jobs = conn.execute(
+            """SELECT id, alert_code, transition_version, event_type, channel,
+                      status, attempt_count, last_error, created_at, updated_at
+               FROM alert_notification_jobs ORDER BY id DESC LIMIT 200"""
+        ).fetchall()
+    return {
+        "alerts": [{**dict(row), "active": bool(row["active"])} for row in states],
+        "notifications": [dict(row) for row in jobs],
+    }
+
+
 @app.post("/api/iilp/v1/partners", dependencies=[Depends(require_admin)], status_code=201)
 def create_partner(body: PartnerCreate) -> dict[str, Any]:
     token = secrets.token_urlsafe(32)
