@@ -101,7 +101,7 @@ def _record_schema_baseline(conn) -> None:
                WHERE table_schema = current_schema() AND table_name = 'schema_migrations'"""
         ).fetchall()}
         if "name" not in columns:
-            conn.execute("ALTER TABLE schema_migrations ADD COLUMN name TEXT")
+            conn.execute("ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS name TEXT")
         conn.execute(
             "UPDATE schema_migrations SET name = 'baseline_existing_schema' WHERE version = 1 AND name IS NULL"
         )
@@ -194,6 +194,7 @@ def init_db(db_path: str) -> None:
         with connect_db(db_path) as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript("""
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS partners (
                 partner_id TEXT PRIMARY KEY,
                 display_name TEXT NOT NULL,
