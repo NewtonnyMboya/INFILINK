@@ -363,3 +363,28 @@ def test_real_tls_receiver_rejects_certificate_for_wrong_hostname(tmp_path, monk
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_post_https_wraps_connection_refusal_and_closes_connection(monkeypatch):
+    class RefusedConnection:
+        closed = False
+
+        def request(self, *args, **kwargs):
+            raise ConnectionRefusedError("connection refused")
+
+        def close(self):
+            self.closed = True
+
+    connection = RefusedConnection()
+    monkeypatch.setattr(
+        https_adapter, "_public_addresses", lambda host, port: ["203.0.113.10"]
+    )
+    monkeypatch.setattr(
+        https_adapter, "_PinnedHTTPSConnection", lambda *args: connection
+    )
+
+    with pytest.raises(https_adapter.AdapterDeliveryError, match="HTTPS delivery failed"):
+        https_adapter._post_https(
+            "https://receiver.example.test/iilp/messages", b"{}", {}, 3
+        )
+    assert connection.closed
