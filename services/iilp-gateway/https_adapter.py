@@ -40,15 +40,18 @@ def _public_addresses(host: str, port: int) -> list[str]:
     return addresses
 
 
+_HTTPS_PORT = 443
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """Connect to a validated IP while retaining hostname-based TLS verification."""
 
     def __init__(self, host: str, address: str, timeout: float):
-        super().__init__(host, port=443, timeout=timeout, context=ssl.create_default_context())
+        super().__init__(host, port=_HTTPS_PORT, timeout=timeout, context=ssl.create_default_context())
         self._validated_address = address
 
     def connect(self):
-        raw = socket.create_connection((self._validated_address, 443), self.timeout)
+        raw = socket.create_connection((self._validated_address, _HTTPS_PORT), self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
         except Exception:
@@ -61,7 +64,7 @@ def _post_https(url: str, body: bytes, headers: dict[str, str], timeout: float) 
     host = parsed.hostname
     if not host:
         raise AdapterConfigurationError("Destination URL has no hostname")
-    addresses = _public_addresses(host, 443)
+    addresses = _public_addresses(host, _HTTPS_PORT)
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
