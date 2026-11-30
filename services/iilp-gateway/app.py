@@ -23,7 +23,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, increment_usage, init_db as database_init_db
+from database import DATABASE_URL, INTEGRITY_ERRORS, IS_POSTGRES as DATABASE_IS_POSTGRES, connect_db as database_connect_db, increment_usage, init_db as database_init_db
 from sentinel_client import emit_sentinel_event
 
 APP_VERSION = "0.1.0"
@@ -368,22 +368,6 @@ async def submit_message(
     if delta > MAX_CLOCK_SKEW_SECONDS:
         raise HTTPException(status_code=422, detail="Message timestamp is outside the allowed clock window.")
 
-    with connect_db() as conn:
-        policy = conn.execute(
-            """SELECT allowed_message_types FROM partner_destinations
-               WHERE partner_id=? AND destination_key=? AND enabled=1""",
-            (partner["partner_id"], body.destination),
-        ).fetchone()
-    if policy is None:
-        audit_event(partner["partner_id"], "message.destination", "rejected",
-                    "Destination is not enabled for this partner")
-        raise HTTPException(status_code=403, detail="Destination is not authorized for this partner.")
-    allowed_types = json.loads(policy["allowed_message_types"])
-    if "*" not in allowed_types and body.messageType not in allowed_types:
-        audit_event(partner["partner_id"], "message.type", "rejected",
-                    "Message type is not allowed for this destination")
-        raise HTTPException(status_code=403, detail="Message type is not authorized for this destination.")
-
     # Reserve usage and enqueue the message in one database transaction.
     # Atomic UPSERT counters are shared by all gateway replicas. An over-limit
     # attempt commits its counter; duplicate messages roll back the reservation.
@@ -394,17 +378,37 @@ async def submit_message(
     received_at = iso_now()
     rate_limited = False
     daily_limited = False
+    destination_denied = False
+    message_type_denied = False
     try:
         with connect_db() as conn:
-            minute_count = increment_usage(conn, partner["partner_id"], "minute", minute_window)
-            if minute_count > partner.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT):
-                rate_limited = True
+            # Lock policy changes out until the authorization decision and enqueue
+            # commit together. SQLite needs an immediate writer transaction;
+            # PostgreSQL uses a row-level share lock.
+            if not DATABASE_IS_POSTGRES:
+                conn.execute("BEGIN IMMEDIATE")
+            policy_query = """SELECT allowed_message_types FROM partner_destinations
+                              WHERE partner_id=? AND destination_key=? AND enabled=1"""
+            if DATABASE_IS_POSTGRES:
+                policy_query += " FOR SHARE"
+            policy = conn.execute(
+                policy_query, (partner["partner_id"], body.destination)
+            ).fetchone()
+            if policy is None:
+                destination_denied = True
             else:
-                daily_count = increment_usage(conn, partner["partner_id"], "day", day_window)
-                if daily_count > partner.get("daily_quota", DEFAULT_DAILY_QUOTA):
-                    daily_limited = True
+                allowed_types = json.loads(policy["allowed_message_types"])
+                message_type_denied = "*" not in allowed_types and body.messageType not in allowed_types
+            if not destination_denied and not message_type_denied:
+                minute_count = increment_usage(conn, partner["partner_id"], "minute", minute_window)
+                if minute_count > partner.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT):
+                    rate_limited = True
                 else:
-                    conn.execute(
+                    daily_count = increment_usage(conn, partner["partner_id"], "day", day_window)
+                    if daily_count > partner.get("daily_quota", DEFAULT_DAILY_QUOTA):
+                        daily_limited = True
+                    else:
+                        conn.execute(
                         """INSERT INTO messages
                            (partner_id, message_id, destination, message_type, timestamp,
                             payload_json, received_at)
@@ -425,6 +429,14 @@ async def submit_message(
         audit_event(partner["partner_id"], "message.accepted", "duplicate", "Duplicate message identifier")
         raise HTTPException(status_code=409, detail="Duplicate messageId for this partner.")
 
+    if destination_denied:
+        audit_event(partner["partner_id"], "message.destination", "rejected",
+                    "Destination is not enabled for this partner")
+        raise HTTPException(status_code=403, detail="Destination is not authorized for this partner.")
+    if message_type_denied:
+        audit_event(partner["partner_id"], "message.type", "rejected",
+                    "Message type is not allowed for this destination")
+        raise HTTPException(status_code=403, detail="Message type is not authorized for this destination.")
     if rate_limited:
         audit_event(partner["partner_id"], "message.rate_limit", "rejected", "Per-minute partner request limit exceeded")
         raise HTTPException(status_code=429, detail="Partner request rate limit exceeded.")
