@@ -125,6 +125,70 @@ def _record_schema_baseline(conn) -> None:
         )
 
 
+
+def _migration_add_delivery_job_lease(conn) -> None:
+    """Add explicit outbox lease expiry and preserve in-flight legacy jobs."""
+    if IS_POSTGRES:
+        columns = {row["column_name"] for row in conn.execute(
+            """SELECT column_name FROM information_schema.columns
+               WHERE table_schema = current_schema() AND table_name = 'delivery_jobs'"""
+        ).fetchall()}
+    else:
+        columns = {row["name"] for row in conn.execute(
+            "PRAGMA table_info(delivery_jobs)"
+        ).fetchall()}
+    if "lease_expires_at" not in columns:
+        conn.execute("ALTER TABLE delivery_jobs ADD COLUMN lease_expires_at TEXT")
+    conn.execute(
+        """UPDATE delivery_jobs SET lease_expires_at = updated_at
+           WHERE status = 'processing' AND lease_expires_at IS NULL"""
+    )
+
+
+# Ordered forward-only migrations. Never edit an already released migration;
+# add a new version for every subsequent schema change.
+MIGRATIONS = (
+    (2, "delivery_job_explicit_lease", _migration_add_delivery_job_lease),
+)
+
+
+def apply_migrations(conn, migrations=None) -> int:
+    """Apply pending migrations atomically and return the current schema version."""
+    migrations = tuple(MIGRATIONS if migrations is None else migrations)
+    versions = [item[0] for item in migrations]
+    if versions != sorted(set(versions)):
+        raise ValueError("Migration versions must be unique and strictly increasing")
+
+    if IS_POSTGRES:
+        # Transaction-scoped lock serializes startup migrations across replicas.
+        conn.execute("SELECT pg_advisory_xact_lock(?)", (814731902614,))
+    else:
+        # The caller commits bootstrap DDL first; this obtains the SQLite writer lock.
+        conn.execute("BEGIN IMMEDIATE")
+
+    row = conn.execute("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").fetchone()
+    current = int(row["version"])
+    if migrations and current > migrations[-1][0]:
+        raise RuntimeError(
+            f"Database schema version {current} is newer than this gateway supports"
+        )
+
+    for version, name, upgrade in migrations:
+        if version <= current:
+            continue
+        if version != current + 1:
+            raise RuntimeError(
+                f"Missing migration {current + 1}; refusing to apply version {version}"
+            )
+        upgrade(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations(version, name) VALUES (?, ?)",
+            (version, name),
+        )
+        current = version
+    return current
+
+
 def init_db(db_path: str) -> None:
     if not IS_POSTGRES:
         with connect_db(db_path) as conn:
@@ -200,6 +264,9 @@ def init_db(db_path: str) -> None:
             if "daily_quota" not in columns:
                 conn.execute("ALTER TABLE partners ADD COLUMN daily_quota INTEGER NOT NULL DEFAULT 10000")
             _record_schema_baseline(conn)
+        apply_migrations(conn)
+            conn.commit()
+            apply_migrations(conn)
         return
 
     if psycopg is None:
