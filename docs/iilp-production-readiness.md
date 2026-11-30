@@ -29,7 +29,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 - Provision PostgreSQL with encryption in transit, private networking, automated backups and point-in-time recovery.
 - Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback, concurrent increments, partner registration, signed message submission, nonce replay rejection, duplicate message rejection, partner-scoped retrieval, outbox enqueue, audit writes, daily quota enforcement and unique concurrent outbox claims.
 - Exercise partner registration, token revocation, message insertion, duplicate rejection, nonce replay rejection, retrieval isolation, quotas and audit writes against PostgreSQL.
-- Maintain a schema migration registry on both SQLite and PostgreSQL. Version 1 records adoption of the existing idempotently bootstrapped schema; it is explicitly a baseline marker, not a replay of historical DDL. Future schema changes must be implemented as ordered, backend-aware migrations and tested for repeatability and recovery.
+- Maintain a schema migration registry on both SQLite and PostgreSQL. Version 1 records adoption of the existing idempotently bootstrapped schema; version 2 adds explicit delivery-job lease expiry. The runner applies ordered forward migrations atomically, serializes PostgreSQL startup with an advisory transaction lock and SQLite startup with an immediate write transaction, and rejects version gaps or databases newer than the code. Migration failures must roll back DDL and registry updates.
 - Define and test a SQLite-to-PostgreSQL migration/export-import procedure if any local data must be retained. Do not assume the application migrates existing SQLite records automatically.
 - Perform a restore into a separate database and verify row counts, foreign keys, message ownership and outbox consistency before release.
 - Define recovery-point and recovery-time objectives and record the restore evidence.
@@ -71,7 +71,7 @@ Production launch is blocked until every applicable gate above has an owner, tes
 
 1. Obtain a successful run of the new PostgreSQL GitHub Actions workflow and fix any PostgreSQL-specific failures.
 2. Extend PostgreSQL integration coverage to concurrent outbox claims, partner revocation, rate-limit races and the remaining gateway operations.
-3. Extend the version-1 baseline registry with ordered forward migrations; test fresh installs, repeat upgrades, legacy adoption and rollback/recovery on both database backends.
+3. Continue adding immutable, ordered forward migrations; test each schema change against fresh installs, repeat upgrades, legacy adoption and rollback/recovery on both database backends.
 4. Build and test one non-financial HTTPS adapter against a controlled test receiver.
 5. Add metrics, alerting, backup/restore evidence and deployment rollback.
 6. Complete independent security review before onboarding live partners or financial providers.
