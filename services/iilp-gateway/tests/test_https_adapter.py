@@ -24,6 +24,7 @@ def _configure(monkeypatch):
     )
     monkeypatch.setenv("IILP_ALLOWED_DESTINATION_HOSTS", "receiver.example.test")
     monkeypatch.setenv("IILP_DELIVERY_HTTP_TIMEOUT_SECONDS", "8")
+    monkeypatch.setenv("IILP_DESTINATION_BEARER_TOKENS", json.dumps({"demo-receiver": "sandbox-secret"}))
 
 
 def test_send_delivery_uses_stable_idempotency_and_validates_ack(monkeypatch):
@@ -41,6 +42,7 @@ def test_send_delivery_uses_stable_idempotency_and_validates_ack(monkeypatch):
     assert captured["payload"]["partnerId"] == "partner-demo"
     assert captured["headers"]["Idempotency-Key"]
     assert captured["headers"]["X-IILP-Message-ID"] == "iilp-msg-000001"
+    assert captured["headers"]["Authorization"] == "Bearer sandbox-secret"
     assert captured["timeout"] == 8
 
 
