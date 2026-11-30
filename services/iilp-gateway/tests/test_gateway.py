@@ -969,3 +969,80 @@ def test_operations_metrics_remains_admin_protected(tmp_path, monkeypatch):
     client = setup_client(tmp_path, monkeypatch)
     response = client.get("/api/iilp/v1/operations/metrics")
     assert response.status_code == 401
+
+
+def test_alert_lifecycle_notifications_are_deduplicated_and_resolve(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
+    client = setup_client(tmp_path, monkeypatch)
+    import alert_dispatcher
+
+    sent = []
+    monkeypatch.setattr(
+        alert_dispatcher, "send_notification",
+        lambda channel, payload, event_key: sent.append((channel, payload, event_key)),
+    )
+    active = [{
+        "code": "pending_queue_age",
+        "severity": "warning",
+        "message": "Pending delivery exceeded threshold.",
+    }]
+    first = alert_dispatcher.synchronize_alerts(active)
+    assert first == {"fired": 1, "resolved": 0, "notifications_queued": 1}
+    repeated = alert_dispatcher.synchronize_alerts(active)
+    assert repeated == {"fired": 0, "resolved": 0, "notifications_queued": 0}
+
+    assert alert_dispatcher.process_one() is True
+    assert len(sent) == 1
+    assert sent[0][0] == "webhook"
+    assert sent[0][1]["event"] == "firing"
+
+    resolved = alert_dispatcher.synchronize_alerts([])
+    assert resolved == {"fired": 0, "resolved": 1, "notifications_queued": 1}
+    assert alert_dispatcher.synchronize_alerts([]) == {
+        "fired": 0, "resolved": 0, "notifications_queued": 0
+    }
+    assert alert_dispatcher.process_one() is True
+    assert len(sent) == 2
+    assert sent[1][1]["event"] == "resolved"
+    assert sent[0][2] != sent[1][2]
+
+    with gateway.connect_db() as conn:
+        state = conn.execute(
+            "SELECT active, transition_version FROM operations_alert_states WHERE alert_code=?",
+            ("pending_queue_age",),
+        ).fetchone()
+        jobs = conn.execute(
+            "SELECT event_type, status FROM alert_notification_jobs ORDER BY id"
+        ).fetchall()
+    assert state["active"] == 0
+    assert state["transition_version"] == 2
+    assert [(row["event_type"], row["status"]) for row in jobs] == [
+        ("firing", "delivered"), ("resolved", "delivered")
+    ]
+
+
+def test_alert_notification_failure_is_retried_with_safe_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
+    setup_client(tmp_path, monkeypatch)
+    import alert_dispatcher
+
+    monkeypatch.setattr(
+        alert_dispatcher, "send_notification",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("secret response body must not persist")),
+    )
+    alert_dispatcher.synchronize_alerts([{
+        "code": "delivery_jobs_failed",
+        "severity": "critical",
+        "message": "Delivery failures require operator review.",
+    }])
+    assert alert_dispatcher.process_one() is True
+    with gateway.connect_db() as conn:
+        row = conn.execute(
+            "SELECT status, attempt_count, last_error FROM alert_notification_jobs"
+        ).fetchone()
+    assert row["status"] == "pending"
+    assert row["attempt_count"] == 1
+    assert row["last_error"] == "Notification channel delivery failed"
+    assert "secret response body" not in row["last_error"]
