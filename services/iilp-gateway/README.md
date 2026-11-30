@@ -38,6 +38,7 @@ The delivery worker uses PostgreSQL row-level locking with `FOR UPDATE SKIP LOCK
 - `GET /api/iilp/v1/partners` — administrator lists partner metadata (never token values).
 - `GET /api/iilp/v1/audit` — administrator reads security and operational audit metadata.
 - `GET /api/iilp/v1/delivery-jobs` — administrator inspects the durable delivery outbox (filter with `?status=pending|processing|delivered|failed`).
+- `POST /api/iilp/v1/partners/{partner_id}/destinations` and `GET` on the same path — administrators configure and inspect destination/message-type allowlists.
 - `delivery_worker.py` — leases ready jobs, calls an explicitly configured adapter, records acknowledgements, and retries failures with capped exponential backoff.
 - `POST /api/iilp/v1/partners/{partner_id}/revoke` — administrator revokes a partner token.
 - `POST /api/iilp/v1/partner/messages` — partner submits a message.
@@ -45,6 +46,26 @@ The delivery worker uses PostgreSQL row-level locking with `FOR UPDATE SKIP LOCK
 
 Administrator routes require `Authorization: Bearer <IILP_ADMIN_KEY>`. Partner routes require the one-time partner token in the same header. Message submission also requires `X-IILP-Timestamp` (Unix seconds), `X-IILP-Nonce` (a fresh random value of 16–128 URL-safe characters), and `X-IILP-Signature` (HMAC-SHA256 hex). Sign the exact raw request body using `timestamp + newline + nonce + newline + raw_body`; the partner API token is the HMAC key. The gateway validates the timestamp window, compares signatures in constant time, and stores each nonce per partner to prevent replay. Never log or expose partner tokens.
 
-## Important implementation limits
+## HTTPS delivery adapter
 
-This is an initial implementation, not production-certified financial infrastructure. It currently uses SQLite and a durable transactional outbox, and includes a transport-agnostic worker, but does not include a bank adapter or an approved external delivery adapter. Accepted messages and their pending outbox jobs are written in the same database transaction. The worker marks a job delivered only when its configured adapter returns successfully. Adapter configuration is mandatory; the worker refuses to start without `IILP_DELIVERY_ADAPTER=module:function`. Implement and approve an adapter that uses HTTPS, destination allowlists, strict timeouts, outbound authentication and idempotency before enabling delivery. Retries use exponential backoff and a configurable maximum attempt count (`IILP_DELIVERY_MAX_ATTEMPTS`, default 8); expired processing leases can be reclaimed after `IILP_DELIVERY_LEASE_SECONDS` (default 300). Run `python delivery_worker.py` as a separate supervised process after configuring the adapter. PostgreSQL support is implemented, but has not yet been validated against a live PostgreSQL server in this Android environment. Before production, run the PostgreSQL integration suite against a real server, extend rate limiting to a shared atomic counter for multi-instance operation, add observability, deploy behind TLS, and complete security and isolation tests. Keep the admin key and token pepper in a managed secret store.
+The repository includes `https_adapter.py`, a synchronous adapter function for the existing worker. Configure the worker with:
+
+```bash
+IILP_DELIVERY_ADAPTER=https_adapter:send_delivery
+IILP_DESTINATION_ENDPOINTS='{"demo-receiver":"https://receiver.example.com/iilp/messages"}'
+IILP_ALLOWED_DESTINATION_HOSTS=receiver.example.com
+IILP_DESTINATION_BEARER_TOKENS='{"demo-receiver":"load-this-from-your-secret-manager"}'
+IILP_DELIVERY_HTTP_TIMEOUT_SECONDS=10
+```
+
+Use the real endpoint and credentials only after provider approval. Endpoint URLs, exact hostname allowlists and bearer credentials are trusted deployment configuration; partner message bodies cannot set or override them. Store bearer tokens in the deployment secret manager and inject them at runtime. Do not put real secrets in shell history, source control, test fixtures or logs.
+
+The adapter requires HTTPS on port 443, rejects URL user-info and fragments, checks the exact hostname allowlist, resolves the hostname and rejects non-public IP addresses, then connects to a validated IP while retaining hostname-based TLS certificate verification. It does not follow redirects. Requests have a bounded timeout and stable idempotency key derived from partner ID and IILP message ID. A response is accepted only when it is 2xx JSON containing the exact submitted `messageId` and a status of `accepted` or `delivered`. A provider's `accepted` acknowledgement means accepted by that provider, not proof of final settlement or business completion.
+
+Run the worker only after configuring an approved adapter and provider contract:
+
+```bash
+python delivery_worker.py
+```
+
+The automated adapter tests mock the network boundary and cover hostname allowlisting, private-address rejection, redirect rejection, stable idempotency, bearer authentication and acknowledgement correlation. They do not establish a live provider connection or replace sandbox testing. Before production, test the adapter against a provider-controlled sandbox and confirm the provider's idempotency and acknowledgement semantics. PostgreSQL support and the full integration suite still require successful CI and live PostgreSQL validation. This is not production-certified financial infrastructure and does not establish live bank, mobile-money or Stanbic connectivity.
