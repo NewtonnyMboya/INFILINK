@@ -145,10 +145,30 @@ def _migration_add_delivery_job_lease(conn) -> None:
     )
 
 
+def _migration_add_delivery_job_fencing(conn) -> None:
+    """Add a per-claim token so expired workers cannot overwrite newer claims."""
+    if IS_POSTGRES:
+        columns = {row["column_name"] for row in conn.execute(
+            """SELECT column_name FROM information_schema.columns
+               WHERE table_schema = current_schema() AND table_name = 'delivery_jobs'"""
+        ).fetchall()}
+    else:
+        columns = {row["name"] for row in conn.execute(
+            "PRAGMA table_info(delivery_jobs)"
+        ).fetchall()}
+    if "lease_token" not in columns:
+        conn.execute("ALTER TABLE delivery_jobs ADD COLUMN lease_token TEXT")
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_delivery_jobs_lease
+           ON delivery_jobs(status, lease_expires_at, id)"""
+    )
+
+
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
 MIGRATIONS = (
     (2, "delivery_job_explicit_lease", _migration_add_delivery_job_lease),
+    (3, "delivery_job_claim_fencing", _migration_add_delivery_job_fencing),
 )
 
 
