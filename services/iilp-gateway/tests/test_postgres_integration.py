@@ -317,6 +317,14 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         row["version"] == 4 and row["name"] == "worker_heartbeat_registry"
         for row in rows
     )
+    assert any(
+        row["version"] == 5 and row["name"] == "partner_destination_authorization"
+        for row in rows
+    )
+    assert any(
+        row["version"] == 6 and row["name"] == "alert_notification_outbox"
+        for row in rows
+    )
     with database.connect_db("unused-postgres-path") as conn:
         columns = {row["column_name"] for row in conn.execute(
             """SELECT column_name FROM information_schema.columns
@@ -330,6 +338,11 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
     with database.connect_db("unused-postgres-path") as conn:
         policy_table = conn.execute("SELECT to_regclass('partner_destinations') AS name").fetchone()
     assert policy_table["name"] == "partner_destinations"
+    with database.connect_db("unused-postgres-path") as conn:
+        alert_table = conn.execute("SELECT to_regclass('alert_notification_jobs') AS name").fetchone()
+        alert_state_table = conn.execute("SELECT to_regclass('operations_alert_states') AS name").fetchone()
+    assert alert_table["name"] == "alert_notification_jobs"
+    assert alert_state_table["name"] == "operations_alert_states"
 
 
 def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
@@ -340,7 +353,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db("unused-postgres-path") as conn:
             database.apply_migrations(
-                conn, ((6, "simulated_failure", broken_upgrade),)
+                conn, ((7, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db("unused-postgres-path") as conn:
@@ -351,5 +364,5 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()]
     assert table["name"] is None
-    assert versions == [1, 2, 3, 4, 5]
+    assert versions == [1, 2, 3, 4, 5, 6]
 
