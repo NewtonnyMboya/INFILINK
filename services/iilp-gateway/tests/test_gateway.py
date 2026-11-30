@@ -456,6 +456,7 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
         (2, "delivery_job_explicit_lease"),
         (3, "delivery_job_claim_fencing"),
         (4, "worker_heartbeat_registry"),
+        (5, "partner_destination_authorization"),
     ]
 
 
