@@ -374,17 +374,25 @@ def test_postgres_alert_transition_outbox_is_deduplicated(postgres_db, monkeypat
     monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
     monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
     code = "pg-alert-" + uuid.uuid4().hex[:16]
-    alert = [{
+    alert = {
         "code": code,
         "severity": "warning",
         "message": "PostgreSQL alert integration probe.",
-    }]
-    first = alert_dispatcher.synchronize_alerts(alert)
-    repeated = alert_dispatcher.synchronize_alerts(alert)
+    }
+    with database.connect_db("unused-postgres-path") as conn:
+        existing = [
+            {"code": row["alert_code"], "severity": row["severity"], "message": row["message"]}
+            for row in conn.execute(
+                """SELECT alert_code, severity, message FROM operations_alert_states
+                   WHERE active=1"""
+            ).fetchall()
+        ]
+    first = alert_dispatcher.synchronize_alerts(existing + [alert])
+    repeated = alert_dispatcher.synchronize_alerts(existing + [alert])
     assert first == {"fired": 1, "resolved": 0, "notifications_queued": 1}
     assert repeated == {"fired": 0, "resolved": 0, "notifications_queued": 0}
 
-    resolved = alert_dispatcher.synchronize_alerts([])
+    resolved = alert_dispatcher.synchronize_alerts(existing)
     assert resolved == {"fired": 0, "resolved": 1, "notifications_queued": 1}
     with database.connect_db("unused-postgres-path") as conn:
         jobs = conn.execute(
