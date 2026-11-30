@@ -123,11 +123,11 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
         partner_a_id = next(p["partner_id"] for p in partner_a if p["display_name"] == "PostgreSQL Partner A")
         token_b = register("pg-api-b-" + uuid.uuid4().hex[:8], "PostgreSQL Partner B")
 
-        def submit(token, message_id, nonce=None):
+        def submit(token, message_id, nonce=None, destination="infilink-core", message_type="integration.test"):
             body = {
                 "messageId": message_id,
-                "destination": "infilink-core",
-                "messageType": "integration.test",
+                "destination": destination,
+                "messageType": message_type,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "payload": {"verified": True},
             }
@@ -150,6 +150,23 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
         message_id = "pg-api-message-" + uuid.uuid4().hex[:12]
         accepted, replay_nonce, _ = submit(token_a, message_id)
         assert accepted.status_code == 201, accepted.text
+
+        policy_update = client.post(
+            f"/api/iilp/v1/partners/{partner_a_id}/destinations",
+            headers=admin_headers,
+            json={"destination_key": "test-sink", "allowed_message_types": ["invoice.created"]},
+        )
+        assert policy_update.status_code == 201, policy_update.text
+        denied_destination, _, _ = submit(
+            token_a, "pg-api-denied-destination-" + uuid.uuid4().hex[:8],
+            destination="unconfigured-sink",
+        )
+        assert denied_destination.status_code == 403
+        denied_type, _, _ = submit(
+            token_a, "pg-api-denied-type-" + uuid.uuid4().hex[:8],
+            destination="test-sink", message_type="invoice.cancelled",
+        )
+        assert denied_type.status_code == 403
 
         replay, _, _ = submit(token_a, "pg-api-replay-" + uuid.uuid4().hex[:8], replay_nonce)
         assert replay.status_code == 409
