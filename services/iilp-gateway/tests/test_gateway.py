@@ -749,3 +749,132 @@ def test_iilp_worker_retries_when_tls_hostname_verification_fails(tmp_path, monk
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def _enqueue_resilience_test_message(tmp_path, monkeypatch, partner_id, message_id):
+    import delivery_worker
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, partner_id, "Resilience Test Partner")
+    accepted = signed_post(client, token, {
+        "messageId": message_id,
+        "destination": "approved-adapter",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"invoiceId": "INV-RESILIENCE"},
+    })
+    assert accepted.status_code == 201
+    return client, delivery_worker
+
+
+def _make_delivery_job_due(job_id):
+    with gateway.connect_db() as conn:
+        conn.execute(
+            "UPDATE delivery_jobs SET available_at=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), job_id),
+        )
+
+
+def test_delivery_worker_retries_transport_timeout_and_recovers(tmp_path, monkeypatch):
+    import https_adapter
+
+    client, worker = _enqueue_resilience_test_message(
+        tmp_path, monkeypatch, "partner-timeout-recovery", "timeout-recovery-001"
+    )
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(
+        https_adapter, "_post_https",
+        lambda *args: (_ for _ in ()).throw(https_adapter.AdapterDeliveryError("HTTPS delivery failed")),
+    )
+    assert worker.process_one(https_adapter.send_delivery)
+
+    pending = client.get(
+        "/api/iilp/v1/delivery-jobs?status=pending",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    ).json()["jobs"]
+    assert len(pending) == 1
+    assert pending[0]["attempt_count"] == 1
+    assert pending[0]["last_error"].startswith("AdapterDeliveryError:")
+    _make_delivery_job_due(pending[0]["id"])
+
+    monkeypatch.setattr(
+        https_adapter, "_post_https",
+        lambda *args: (200, b'{"messageId":"timeout-recovery-001","status":"delivered"}'),
+    )
+    assert worker.process_one(https_adapter.send_delivery)
+    delivered = client.get(
+        "/api/iilp/v1/delivery-jobs?status=delivered",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    ).json()["jobs"]
+    assert len(delivered) == 1
+    assert delivered[0]["attempt_count"] == 2
+
+
+def test_delivery_worker_retries_connection_refusal(tmp_path, monkeypatch):
+    import https_adapter
+
+    client, worker = _enqueue_resilience_test_message(
+        tmp_path, monkeypatch, "partner-connection-refused", "connection-refused-001"
+    )
+    monkeypatch.setattr(
+        https_adapter, "_post_https",
+        lambda *args: (_ for _ in ()).throw(https_adapter.AdapterDeliveryError("HTTPS delivery failed")),
+    )
+    assert worker.process_one(https_adapter.send_delivery)
+    jobs = client.get(
+        "/api/iilp/v1/delivery-jobs?status=pending",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    ).json()["jobs"]
+    assert len(jobs) == 1
+    assert jobs[0]["attempt_count"] == 1
+    assert jobs[0]["message_id"] == "connection-refused-001"
+
+
+def test_delivery_worker_retries_malformed_provider_acknowledgement(tmp_path, monkeypatch):
+    import https_adapter
+
+    client, worker = _enqueue_resilience_test_message(
+        tmp_path, monkeypatch, "partner-malformed-ack", "malformed-ack-001"
+    )
+    monkeypatch.setattr(
+        https_adapter, "_post_https",
+        lambda *args: (200, b'{"messageId":"wrong-id","status":"delivered"}'),
+    )
+    assert worker.process_one(https_adapter.send_delivery)
+    jobs = client.get(
+        "/api/iilp/v1/delivery-jobs?status=pending",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    ).json()["jobs"]
+    assert len(jobs) == 1
+    assert jobs[0]["attempt_count"] == 1
+    assert jobs[0]["last_error"].startswith("AdapterDeliveryError:")
+
+
+def test_delivery_worker_marks_job_failed_after_retry_budget(tmp_path, monkeypatch):
+    import https_adapter
+
+    client, worker = _enqueue_resilience_test_message(
+        tmp_path, monkeypatch, "partner-retry-exhaustion", "retry-exhaustion-001"
+    )
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(
+        https_adapter, "_post_https",
+        lambda *args: (_ for _ in ()).throw(https_adapter.AdapterDeliveryError("HTTPS delivery failed")),
+    )
+
+    assert worker.process_one(https_adapter.send_delivery)
+    pending = client.get(
+        "/api/iilp/v1/delivery-jobs?status=pending",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    ).json()["jobs"]
+    assert len(pending) == 1
+    _make_delivery_job_due(pending[0]["id"])
+
+    assert worker.process_one(https_adapter.send_delivery)
+    failed = client.get(
+        "/api/iilp/v1/delivery-jobs?status=failed",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    ).json()["jobs"]
+    assert len(failed) == 1
+    assert failed[0]["attempt_count"] == 2
+    assert failed[0]["message_id"] == "retry-exhaustion-001"
