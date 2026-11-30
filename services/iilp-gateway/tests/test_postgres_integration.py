@@ -75,3 +75,97 @@ def test_postgres_usage_counter_is_atomic_across_connections(postgres_db):
         counts = list(pool.map(increment, range(32)))
 
     assert sorted(counts) == list(range(1, 33))
+
+
+def test_postgres_gateway_api_registration_signed_submission_and_isolation(postgres_db, monkeypatch):
+    """Exercise the real FastAPI routes against PostgreSQL, not only SQL helpers."""
+    import hashlib
+    import hmac
+    import json
+    import secrets
+    import time
+    from datetime import datetime, timezone
+
+    from fastapi.testclient import TestClient
+    import app as gateway
+
+    monkeypatch.setattr(gateway, "ADMIN_KEY", "A" * 48)
+    monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
+    monkeypatch.setattr(gateway, "DB_PATH", "unused-postgres-path")
+
+    with TestClient(gateway.app) as client:
+        admin_headers = {"Authorization": "Bearer " + "A" * 48}
+
+        def register(partner_id, display_name, quota=100):
+            response = client.post(
+                "/api/iilp/v1/partners",
+                headers=admin_headers,
+                json={
+                    "partner_id": partner_id,
+                    "display_name": display_name,
+                    "rate_limit_per_minute": 50,
+                    "daily_quota": quota,
+                },
+            )
+            assert response.status_code == 201, response.text
+            return response.json()["api_token"]
+
+        token_a = register("pg-api-a-" + uuid.uuid4().hex[:8], "PostgreSQL Partner A")
+        partner_a = client.get("/api/iilp/v1/partners", headers=admin_headers).json()["partners"]
+        partner_a_id = next(p["partner_id"] for p in partner_a if p["display_name"] == "PostgreSQL Partner A")
+        token_b = register("pg-api-b-" + uuid.uuid4().hex[:8], "PostgreSQL Partner B")
+
+        def submit(token, message_id, nonce=None):
+            body = {
+                "messageId": message_id,
+                "destination": "infilink-core",
+                "messageType": "integration.test",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "payload": {"verified": True},
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = nonce or secrets.token_urlsafe(18)
+            canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+            signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
+            return client.post(
+                "/api/iilp/v1/partner/messages",
+                content=raw,
+                headers={
+                    "Authorization": "Bearer " + token,
+                    "X-IILP-Timestamp": timestamp,
+                    "X-IILP-Nonce": nonce,
+                    "X-IILP-Signature": signature,
+                },
+            ), nonce, body
+
+        message_id = "pg-api-message-" + uuid.uuid4().hex[:12]
+        accepted, replay_nonce, _ = submit(token_a, message_id)
+        assert accepted.status_code == 201, accepted.text
+
+        replay, _, _ = submit(token_a, "pg-api-replay-" + uuid.uuid4().hex[:8], replay_nonce)
+        assert replay.status_code == 409
+
+        duplicate, _, _ = submit(token_a, message_id)
+        assert duplicate.status_code == 409
+
+        own = client.get(
+            "/api/iilp/v1/partner/messages",
+            headers={"Authorization": "Bearer " + token_a},
+        )
+        other = client.get(
+            "/api/iilp/v1/partner/messages",
+            headers={"Authorization": "Bearer " + token_b},
+        )
+        assert any(item["messageId"] == message_id for item in own.json()["messages"])
+        assert other.json()["messages"] == []
+
+        jobs = client.get("/api/iilp/v1/delivery-jobs", headers=admin_headers)
+        assert any(job["message_id"] == message_id and job["status"] == "pending"
+                   for job in jobs.json()["jobs"])
+        audit = client.get(
+            "/api/iilp/v1/audit",
+            params={"partner_id": partner_a_id},
+            headers=admin_headers,
+        )
+        assert any(event["event_type"] == "message.accepted" for event in audit.json()["events"])
