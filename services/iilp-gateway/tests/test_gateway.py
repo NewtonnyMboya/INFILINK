@@ -884,3 +884,88 @@ def test_delivery_worker_marks_job_failed_after_retry_budget(tmp_path, monkeypat
     assert len(failed) == 1
     assert failed[0]["attempt_count"] == 2
     assert failed[0]["message_id"] == "retry-exhaustion-001"
+
+
+def test_operations_metrics_report_destination_rates_retry_exhaustion_and_alerts(tmp_path, monkeypatch):
+    from datetime import timedelta
+    import delivery_worker
+
+    monkeypatch.setenv("IILP_ALERT_PENDING_AGE_SECONDS", "60")
+    monkeypatch.setenv("IILP_ALERT_WORKER_STALE_SECONDS", "30")
+    monkeypatch.setenv("IILP_ALERT_MIN_SUCCESS_RATE", "0.90")
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-observability", "Observability Partner")
+
+    for index in range(5):
+        message_id = f"observability-completed-{index:03d}"
+        accepted = signed_post(client, token, {
+            "messageId": message_id,
+            "destination": "approved-adapter",
+            "messageType": "invoice.created",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "payload": {"sequence": index},
+        })
+        assert accepted.status_code == 201
+        state = "failed" if index == 4 else "delivered"
+        attempts = 8 if state == "failed" else (2 if index == 1 else 1)
+        with gateway.connect_db() as conn:
+            conn.execute(
+                """UPDATE delivery_jobs
+                   SET status=?, attempt_count=?, updated_at=?
+                   WHERE partner_id=? AND message_id=?""",
+                (state, attempts, datetime.now(timezone.utc).isoformat(),
+                 "partner-observability", message_id),
+            )
+
+    pending_id = "observability-pending-001"
+    accepted = signed_post(client, token, {
+        "messageId": pending_id,
+        "destination": "core",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"sequence": 99},
+    })
+    assert accepted.status_code == 201
+    old = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    with gateway.connect_db() as conn:
+        conn.execute(
+            "UPDATE delivery_jobs SET created_at=?, available_at=? WHERE partner_id=? AND message_id=?",
+            (old, old, "partner-observability", pending_id),
+        )
+    delivery_worker.record_worker_heartbeat("running")
+    with gateway.connect_db() as conn:
+        conn.execute(
+            "UPDATE worker_heartbeats SET last_seen_at=?",
+            ((datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),),
+        )
+
+    response = client.get(
+        "/api/iilp/v1/operations/metrics",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["retry_exhausted_jobs"] == 1
+    assert data["delivery_24h"]["completed"] == 5
+    assert data["delivery_24h"]["success_rate"] == 0.8
+
+    by_destination = {item["destination"]: item for item in data["destinations"]}
+    assert by_destination["approved-adapter"]["delivered"] == 4
+    assert by_destination["approved-adapter"]["failed"] == 1
+    assert by_destination["approved-adapter"]["success_rate"] == 0.8
+    assert by_destination["approved-adapter"]["retried_jobs"] == 1
+    assert by_destination["core"]["pending"] == 1
+
+    alert_codes = {alert["code"] for alert in data["alerts"]}
+    assert alert_codes == {
+        "pending_queue_age",
+        "delivery_jobs_failed",
+        "delivery_success_rate_low",
+        "delivery_worker_unavailable",
+    }
+
+
+def test_operations_metrics_remains_admin_protected(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    response = client.get("/api/iilp/v1/operations/metrics")
+    assert response.status_code == 401
