@@ -27,7 +27,7 @@ SQLite remains the default for local development. To use PostgreSQL, install the
 IILP_DATABASE_URL=postgresql://USER:PASSWORD@DB_HOST:5432/DB_NAME
 ```
 
-The service creates its PostgreSQL tables and indexes at startup and records schema version 1 in `schema_migrations`. PostgreSQL uses `psycopg` 3 and dictionary rows. Do not commit the connection URL or put it in client-side configuration. Require TLS for remote database connections, restrict network access to the gateway, use a dedicated least-privilege database role, and enable managed backups and point-in-time recovery. Existing SQLite data is not automatically copied to PostgreSQL; use a separately tested export/import procedure before cutover.
+The service creates its PostgreSQL tables and indexes at startup and records ordered schema migrations in `schema_migrations` (baseline version 1; current migration version 6 includes the alert lifecycle and notification outbox). PostgreSQL uses `psycopg` 3 and dictionary rows. Do not commit the connection URL or put it in client-side configuration. Require TLS for remote database connections, restrict network access to the gateway, use a dedicated least-privilege database role, and enable managed backups and point-in-time recovery. Existing SQLite data is not automatically copied to PostgreSQL; use a separately tested export/import procedure before cutover.
 
 The delivery worker uses PostgreSQL row-level locking with `FOR UPDATE SKIP LOCKED` so multiple workers can claim different jobs without competing for the same row. SQLite continues to use `BEGIN IMMEDIATE`.
 
