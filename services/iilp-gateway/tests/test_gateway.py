@@ -322,6 +322,57 @@ def test_delivery_worker_recovers_expired_claim_after_worker_crash(tmp_path, mon
     assert recovered["attempt"] == abandoned["attempt"] + 1
     assert recovered["lease_token"] != abandoned["lease_token"]
 
+
+def test_readiness_and_operational_metrics(tmp_path, monkeypatch):
+    import delivery_worker
+
+    client = setup_client(tmp_path, monkeypatch)
+    ready = client.get("/ready")
+    assert ready.status_code == 200
+    assert ready.json()["status"] == "ready"
+    delivery_worker.record_worker_heartbeat("running")
+    metrics = client.get(
+        "/api/iilp/v1/operations/metrics",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    )
+    assert metrics.status_code == 200
+    assert metrics.json()["queue"] == {
+        "pending": 0, "processing": 0, "delivered": 0, "failed": 0
+    }
+    assert len(metrics.json()["workers"]) == 1
+    assert metrics.json()["workers"][0]["status"] == "running"
+
+
+def test_operator_can_retry_only_failed_delivery_jobs(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-operator", "Operator Retry Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "operator-retry-001",
+        "destination": "approved-adapter",
+        "messageType": "test.event",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"safe": True},
+    })
+    assert accepted.status_code == 201
+    with gateway.connect_db() as conn:
+        conn.execute(
+            """UPDATE delivery_jobs SET status='failed', last_error='permanent failure'
+               WHERE partner_id=? AND message_id=?""",
+            ("partner-operator", "operator-retry-001"),
+        )
+    retry = client.post(
+        "/api/iilp/v1/delivery-jobs/1/retry",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    )
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "pending"
+    again = client.post(
+        "/api/iilp/v1/delivery-jobs/1/retry",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    )
+    assert again.status_code == 409
+
+
 def test_usage_counter_is_atomic_under_concurrent_writers(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -358,6 +409,7 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
         (1, "baseline_existing_schema"),
         (2, "delivery_job_explicit_lease"),
         (3, "delivery_job_claim_fencing"),
+        (4, "worker_heartbeat_registry"),
     ]
 
 
@@ -401,7 +453,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(
-                conn, ((4, "simulated_failure", broken_upgrade),)
+                conn, ((5, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db(db_path) as conn:
@@ -416,7 +468,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
             ).fetchall()
         ]
     assert "migration_partial_probe" not in tables
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
 
 
 def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
@@ -424,6 +476,6 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "IS_POSTGRES", False)
     monkeypatch.setattr(database, "DATABASE_URL", "")
     database.init_db(db_path)
-    with pytest.raises(RuntimeError, match="Missing migration 3"):
+    with pytest.raises(RuntimeError, match="Missing migration 4"):
         with database.connect_db(db_path) as conn:
-            database.apply_migrations(conn, ((4, "gap", lambda conn: None),))
+            database.apply_migrations(conn, ((5, "gap", lambda conn: None),))
