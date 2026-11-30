@@ -164,11 +164,25 @@ def _migration_add_delivery_job_fencing(conn) -> None:
     )
 
 
+def _migration_add_worker_heartbeats(conn) -> None:
+    """Persist worker liveness for operator monitoring."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS worker_heartbeats (
+            worker_id TEXT PRIMARY KEY,
+            hostname TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('running','stopping','stopped')),
+            started_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL
+        )"""
+    )
+
+
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
 MIGRATIONS = (
     (2, "delivery_job_explicit_lease", _migration_add_delivery_job_lease),
     (3, "delivery_job_claim_fencing", _migration_add_delivery_job_fencing),
+    (4, "worker_heartbeat_registry", _migration_add_worker_heartbeats),
 )
 
 
