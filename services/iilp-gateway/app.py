@@ -191,7 +191,14 @@ def readiness() -> dict[str, str]:
 
 @app.get("/api/iilp/v1/operations/metrics", dependencies=[Depends(require_admin)])
 def operations_metrics() -> dict[str, Any]:
-    """Return queue and delivery metrics without exposing message payloads."""
+    """Return privacy-safe queue, destination and alert metrics."""
+    from datetime import timedelta
+
+    now = utc_now()
+    recent_cutoff = (now - timedelta(hours=24)).isoformat()
+    stale_cutoff = (now - timedelta(seconds=int(os.getenv("IILP_ALERT_WORKER_STALE_SECONDS", "120")))).isoformat()
+    pending_age_threshold = max(1, int(os.getenv("IILP_ALERT_PENDING_AGE_SECONDS", "300")))
+    success_rate_threshold = min(1.0, max(0.0, float(os.getenv("IILP_ALERT_MIN_SUCCESS_RATE", "0.95"))))
     with connect_db() as conn:
         rows = conn.execute(
             "SELECT status, COUNT(*) AS count FROM delivery_jobs GROUP BY status"
@@ -202,6 +209,9 @@ def operations_metrics() -> dict[str, Any]:
         retried = conn.execute(
             "SELECT COUNT(*) AS count FROM delivery_jobs WHERE attempt_count > 1"
         ).fetchone()["count"]
+        exhausted = conn.execute(
+            "SELECT COUNT(*) AS count FROM delivery_jobs WHERE status='failed' AND attempt_count > 0"
+        ).fetchone()["count"]
         workers = conn.execute(
             """SELECT worker_id, hostname, status, started_at, last_seen_at
                FROM worker_heartbeats ORDER BY last_seen_at DESC"""
@@ -209,12 +219,33 @@ def operations_metrics() -> dict[str, Any]:
         delivered = conn.execute(
             "SELECT created_at, updated_at FROM delivery_jobs WHERE status='delivered' ORDER BY id DESC LIMIT 1000"
         ).fetchall()
+        destinations = conn.execute(
+            """SELECT m.destination,
+                      COUNT(*) AS total_jobs,
+                      SUM(CASE WHEN j.status='pending' THEN 1 ELSE 0 END) AS pending,
+                      SUM(CASE WHEN j.status='processing' THEN 1 ELSE 0 END) AS processing,
+                      SUM(CASE WHEN j.status='delivered' THEN 1 ELSE 0 END) AS delivered,
+                      SUM(CASE WHEN j.status='failed' THEN 1 ELSE 0 END) AS failed,
+                      SUM(j.attempt_count) AS delivery_attempts,
+                      SUM(CASE WHEN j.attempt_count > 1 THEN 1 ELSE 0 END) AS retried_jobs
+               FROM delivery_jobs j
+               JOIN messages m ON m.partner_id=j.partner_id AND m.message_id=j.message_id
+               GROUP BY m.destination ORDER BY m.destination"""
+        ).fetchall()
+        recent = conn.execute(
+            """SELECT
+                 COUNT(*) AS completed,
+                 SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END) AS delivered,
+                 SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed
+               FROM delivery_jobs WHERE status IN ('delivered','failed') AND updated_at>=?""",
+            (recent_cutoff,),
+        ).fetchone()
     counts = {name: 0 for name in ("pending", "processing", "delivered", "failed")}
     counts.update({row["status"]: row["count"] for row in rows})
     oldest_age = None
     if pending:
         oldest = datetime.fromisoformat(pending["created_at"])
-        oldest_age = max(0, int((utc_now() - oldest).total_seconds()))
+        oldest_age = max(0, int((now - oldest).total_seconds()))
     latencies = []
     for row in delivered:
         try:
@@ -223,12 +254,72 @@ def operations_metrics() -> dict[str, Any]:
             latencies.append(max(0, (end - start).total_seconds()))
         except (TypeError, ValueError):
             continue
+
+    destination_metrics = []
+    for row in destinations:
+        item = dict(row)
+        completed = item["delivered"] + item["failed"]
+        item["success_rate"] = round(item["delivered"] / completed, 4) if completed else None
+        destination_metrics.append(item)
+
+    recent_completed = int(recent["completed"] or 0)
+    recent_delivered = int(recent["delivered"] or 0)
+    recent_failed = int(recent["failed"] or 0)
+    recent_success_rate = round(recent_delivered / recent_completed, 4) if recent_completed else None
+    worker_metrics = [dict(row) for row in workers]
+    fresh_running_workers = [
+        worker for worker in worker_metrics
+        if worker["status"] == "running" and worker["last_seen_at"] >= stale_cutoff
+    ]
+
+    alerts = []
+    if oldest_age is not None and oldest_age >= pending_age_threshold:
+        alerts.append({
+            "code": "pending_queue_age",
+            "severity": "warning",
+            "message": "The oldest pending delivery has exceeded the configured age threshold.",
+            "observed_seconds": oldest_age,
+            "threshold_seconds": pending_age_threshold,
+        })
+    if counts["failed"] > 0:
+        alerts.append({
+            "code": "delivery_jobs_failed",
+            "severity": "critical",
+            "message": "One or more delivery jobs are permanently failed and require operator review.",
+            "observed_count": counts["failed"],
+        })
+    if recent_completed >= 5 and recent_success_rate is not None and recent_success_rate < success_rate_threshold:
+        alerts.append({
+            "code": "delivery_success_rate_low",
+            "severity": "warning",
+            "message": "The 24-hour delivery success rate is below the configured threshold.",
+            "observed_rate": recent_success_rate,
+            "threshold_rate": success_rate_threshold,
+            "sample_size": recent_completed,
+        })
+    if (counts["pending"] + counts["processing"]) > 0 and not fresh_running_workers:
+        alerts.append({
+            "code": "delivery_worker_unavailable",
+            "severity": "critical",
+            "message": "Delivery work is queued but no fresh running worker heartbeat is present.",
+            "stale_after_seconds": int(os.getenv("IILP_ALERT_WORKER_STALE_SECONDS", "120")),
+        })
+
     return {
         "queue": counts,
         "oldest_pending_age_seconds": oldest_age,
         "jobs_retried": retried,
+        "retry_exhausted_jobs": exhausted,
         "average_delivery_latency_seconds": round(sum(latencies) / len(latencies), 3) if latencies else None,
-        "workers": [dict(row) for row in workers],
+        "delivery_24h": {
+            "completed": recent_completed,
+            "delivered": recent_delivered,
+            "failed": recent_failed,
+            "success_rate": recent_success_rate,
+        },
+        "destinations": destination_metrics,
+        "workers": worker_metrics,
+        "alerts": alerts,
     }
 
 
