@@ -79,6 +79,52 @@ def connect_db(db_path: str) -> Iterator[object]:
         conn.close()
 
 
+
+def _record_schema_baseline(conn) -> None:
+    """Record the existing gateway schema as migration version 1.
+
+    The schema bootstrap above remains idempotent for legacy installations.
+    Version 1 is an adoption marker, not a claim that historical DDL was
+    replayed as a migration. Future schema changes must be added as ordered
+    migrations and recorded only after their upgrade function succeeds.
+    """
+    if IS_POSTGRES:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )"""
+        )
+        columns = {row["column_name"] for row in conn.execute(
+            """SELECT column_name FROM information_schema.columns
+               WHERE table_schema = current_schema() AND table_name = 'schema_migrations'"""
+        ).fetchall()}
+        if "name" not in columns:
+            conn.execute("ALTER TABLE schema_migrations ADD COLUMN name TEXT")
+        conn.execute(
+            "UPDATE schema_migrations SET name = 'baseline_existing_schema' WHERE version = 1 AND name IS NULL"
+        )
+        conn.execute(
+            """INSERT INTO schema_migrations(version, name)
+               VALUES (?, ?) ON CONFLICT(version) DO NOTHING""",
+            (1, "baseline_existing_schema"),
+        )
+    else:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO schema_migrations(version, name)
+               VALUES (?, ?)""",
+            (1, "baseline_existing_schema"),
+        )
+
+
 def init_db(db_path: str) -> None:
     if not IS_POSTGRES:
         with connect_db(db_path) as conn:
@@ -153,6 +199,7 @@ def init_db(db_path: str) -> None:
                 conn.execute("ALTER TABLE partners ADD COLUMN rate_limit_per_minute INTEGER NOT NULL DEFAULT 60")
             if "daily_quota" not in columns:
                 conn.execute("ALTER TABLE partners ADD COLUMN daily_quota INTEGER NOT NULL DEFAULT 10000")
+            _record_schema_baseline(conn)
         return
 
     if psycopg is None:
@@ -206,7 +253,4 @@ def init_db(db_path: str) -> None:
         ]
         for statement in statements:
             conn.execute(statement)
-        conn.execute(
-            "INSERT INTO schema_migrations(version) VALUES (?) ON CONFLICT(version) DO NOTHING",
-            (1,),
-        )
+        _record_schema_baseline(conn)
