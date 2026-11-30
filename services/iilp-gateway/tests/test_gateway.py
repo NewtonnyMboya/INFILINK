@@ -526,7 +526,7 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     database.init_db(db_path)
     with pytest.raises(RuntimeError, match="Missing migration 7"):
         with database.connect_db(db_path) as conn:
-            database.apply_migrations(conn, ((7, "gap", lambda conn: None),))
+            database.apply_migrations(conn, ((8, "gap", lambda conn: None),))
 
 
 
