@@ -274,3 +274,36 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         row["version"] == 1 and row["name"] == "baseline_existing_schema"
         for row in rows
     )
+    assert any(
+        row["version"] == 2 and row["name"] == "delivery_job_explicit_lease"
+        for row in rows
+    )
+    with database.connect_db("unused-postgres-path") as conn:
+        columns = {row["column_name"] for row in conn.execute(
+            """SELECT column_name FROM information_schema.columns
+               WHERE table_schema = current_schema() AND table_name = 'delivery_jobs'"""
+        ).fetchall()}
+    assert "lease_expires_at" in columns
+
+
+def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
+    def broken_upgrade(conn):
+        conn.execute("CREATE TABLE migration_partial_probe (id BIGINT PRIMARY KEY)")
+        raise RuntimeError("simulated migration failure")
+
+    with pytest.raises(RuntimeError, match="simulated migration failure"):
+        with database.connect_db("unused-postgres-path") as conn:
+            database.apply_migrations(
+                conn, ((3, "simulated_failure", broken_upgrade),)
+            )
+
+    with database.connect_db("unused-postgres-path") as conn:
+        table = conn.execute(
+            "SELECT to_regclass('migration_partial_probe') AS name"
+        ).fetchone()
+        versions = [row["version"] for row in conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall()]
+    assert table["name"] is None
+    assert versions == [1, 2]
+
