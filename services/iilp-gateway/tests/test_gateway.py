@@ -274,3 +274,45 @@ def test_usage_counter_is_atomic_under_concurrent_writers(tmp_path, monkeypatch)
 
     assert sorted(counts) == list(range(1, 49))
     assert token
+
+
+
+def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "migration.sqlite3")
+    monkeypatch.setattr(database, "IS_POSTGRES", False)
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    database.init_db(db_path)
+    database.init_db(db_path)
+    with database.connect_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT version, name FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    assert [(row["version"], row["name"]) for row in rows] == [
+        (1, "baseline_existing_schema")
+    ]
+
+
+def test_sqlite_existing_schema_is_adopted_without_data_loss(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "legacy.sqlite3")
+    monkeypatch.setattr(database, "IS_POSTGRES", False)
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    database.init_db(db_path)
+    with database.connect_db(db_path) as conn:
+        conn.execute(
+            """INSERT INTO partners
+               (partner_id, display_name, token_hash, status, created_at)
+               VALUES (?, ?, ?, 'active', ?)""",
+            ("legacy-partner", "Legacy", "hash", "2026-01-01T00:00:00Z"),
+        )
+        conn.execute("DELETE FROM schema_migrations")
+    database.init_db(db_path)
+    with database.connect_db(db_path) as conn:
+        partner = conn.execute(
+            "SELECT display_name FROM partners WHERE partner_id = ?",
+            ("legacy-partner",),
+        ).fetchone()
+        migration = conn.execute(
+            "SELECT version FROM schema_migrations WHERE version = 1"
+        ).fetchone()
+    assert partner["display_name"] == "Legacy"
+    assert migration is not None
