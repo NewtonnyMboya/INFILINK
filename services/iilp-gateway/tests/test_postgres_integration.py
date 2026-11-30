@@ -108,7 +108,15 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
                 },
             )
             assert response.status_code == 201, response.text
-            return response.json()["api_token"]
+            token = response.json()["api_token"]
+            for destination in ("infilink-core", "test-sink"):
+                configured = client.post(
+                    f"/api/iilp/v1/partners/{partner_id}/destinations",
+                    headers=admin_headers,
+                    json={"destination_key": destination, "allowed_message_types": ["*"]},
+                )
+                assert configured.status_code == 201, configured.text
+            return token
 
         token_a = register("pg-api-a-" + uuid.uuid4().hex[:8], "PostgreSQL Partner A")
         partner_a = client.get("/api/iilp/v1/partners", headers=admin_headers).json()["partners"]
@@ -199,6 +207,12 @@ def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypa
         )
         assert registered.status_code == 201, registered.text
         token = registered.json()["api_token"]
+        configured = client.post(
+            f"/api/iilp/v1/partners/{registered.json()['partner_id']}/destinations",
+            headers={"Authorization": "Bearer " + "A" * 48},
+            json={"destination_key": "infilink-core", "allowed_message_types": ["*"]},
+        )
+        assert configured.status_code == 201, configured.text
 
         def submit(message_id):
             body = {
@@ -296,6 +310,9 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
     with database.connect_db("unused-postgres-path") as conn:
         heartbeat_table = conn.execute("SELECT to_regclass('worker_heartbeats') AS name").fetchone()
     assert heartbeat_table["name"] == "worker_heartbeats"
+    with database.connect_db("unused-postgres-path") as conn:
+        policy_table = conn.execute("SELECT to_regclass('partner_destinations') AS name").fetchone()
+    assert policy_table["name"] == "partner_destinations"
 
 
 def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
@@ -317,5 +334,5 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()]
     assert table["name"] is None
-    assert versions == [1, 2, 3, 4]
+    assert versions == [1, 2, 3, 4, 5]
 
