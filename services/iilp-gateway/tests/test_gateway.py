@@ -1076,3 +1076,42 @@ def test_alert_webhook_requires_allowlisted_https_and_uses_idempotency_key(tmp_p
     monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "other.example.org")
     with pytest.raises(ValueError, match="allowlisted"):
         alert_dispatcher._send_webhook(payload, "stable-event-key")
+
+
+def test_admin_can_retry_only_failed_alert_notifications(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
+    client = setup_client(tmp_path, monkeypatch)
+    import alert_dispatcher
+
+    alert_dispatcher.synchronize_alerts([{
+        "code": "worker_unavailable_test",
+        "severity": "critical",
+        "message": "Worker unavailable test alert.",
+    }])
+    with gateway.connect_db() as conn:
+        conn.execute(
+            "UPDATE alert_notification_jobs SET status='failed', attempt_count=8"
+        )
+        job_id = conn.execute(
+            "SELECT id FROM alert_notification_jobs"
+        ).fetchone()["id"]
+
+    headers = {"Authorization": "Bearer " + "A" * 48}
+    retried = client.post(
+        f"/api/iilp/v1/operations/alert-notifications/{job_id}/retry",
+        headers=headers,
+    )
+    assert retried.status_code == 200
+    assert retried.json() == {"job_id": job_id, "status": "pending"}
+    again = client.post(
+        f"/api/iilp/v1/operations/alert-notifications/{job_id}/retry",
+        headers=headers,
+    )
+    assert again.status_code == 404
+    with gateway.connect_db() as conn:
+        row = conn.execute(
+            "SELECT status, attempt_count, last_error FROM alert_notification_jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert (row["status"], row["attempt_count"], row["last_error"]) == ("pending", 0, None)
