@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 import app as gateway
 import database
+import pytest
 
 
 def setup_client(tmp_path, monkeypatch):
@@ -288,7 +289,8 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
             "SELECT version, name FROM schema_migrations ORDER BY version"
         ).fetchall()
     assert [(row["version"], row["name"]) for row in rows] == [
-        (1, "baseline_existing_schema")
+        (1, "baseline_existing_schema"),
+        (2, "delivery_job_explicit_lease"),
     ]
 
 
@@ -316,3 +318,45 @@ def test_sqlite_existing_schema_is_adopted_without_data_loss(tmp_path, monkeypat
         ).fetchone()
     assert partner["display_name"] == "Legacy"
     assert migration is not None
+
+
+
+def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "migration-rollback.sqlite3")
+    monkeypatch.setattr(database, "IS_POSTGRES", False)
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    database.init_db(db_path)
+
+    def broken_upgrade(conn):
+        conn.execute("CREATE TABLE migration_partial_probe (id INTEGER PRIMARY KEY)")
+        raise RuntimeError("simulated migration failure")
+
+    with pytest.raises(RuntimeError, match="simulated migration failure"):
+        with database.connect_db(db_path) as conn:
+            database.apply_migrations(
+                conn, ((3, "simulated_failure", broken_upgrade),)
+            )
+
+    with database.connect_db(db_path) as conn:
+        tables = {
+            row["name"] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        versions = [
+            row["version"] for row in conn.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+    assert "migration_partial_probe" not in tables
+    assert versions == [1, 2]
+
+
+def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "migration-gap.sqlite3")
+    monkeypatch.setattr(database, "IS_POSTGRES", False)
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    database.init_db(db_path)
+    with pytest.raises(RuntimeError, match="Missing migration 3"):
+        with database.connect_db(db_path) as conn:
+            database.apply_migrations(conn, ((4, "gap", lambda conn: None),))
