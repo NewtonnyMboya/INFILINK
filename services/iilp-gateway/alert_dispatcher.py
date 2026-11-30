@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import signal
 import smtplib
@@ -122,6 +123,9 @@ def synchronize_alerts(alerts: list[dict]) -> dict[str, int]:
                        WHERE alert_code=? AND active=1""",
                     (alert["severity"], alert["message"], timestamp, code),
                 )
+                # Enqueue newly configured channels for alerts that are already active.
+                queued += _enqueue(conn, code, int(old["transition_version"]), "firing",
+                                   alert["severity"], alert["message"], timestamp)
 
         for code, old in previous.items():
             if old["active"] and code not in current:
@@ -290,6 +294,7 @@ def process_one() -> bool:
 
 def main() -> None:
     stopping = threading.Event()
+    logger = logging.getLogger("iilp.alert_dispatcher")
 
     def request_shutdown(signum, frame):
         stopping.set()
@@ -297,7 +302,15 @@ def main() -> None:
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
     while not stopping.is_set():
-        if not process_one():
+        try:
+            synchronize_alerts(gateway.operations_metrics()["alerts"])
+        except Exception as exc:
+            logger.error("Alert state synchronization failed (%s)", type(exc).__name__)
+        try:
+            if not process_one():
+                stopping.wait(POLL_SECONDS)
+        except Exception as exc:
+            logger.error("Alert notification dispatch cycle failed (%s)", type(exc).__name__)
             stopping.wait(POLL_SECONDS)
 
 
