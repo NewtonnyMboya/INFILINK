@@ -38,6 +38,7 @@ The delivery worker uses PostgreSQL row-level locking with `FOR UPDATE SKIP LOCK
 - `GET /api/iilp/v1/partners` — administrator lists partner metadata (never token values).
 - `GET /api/iilp/v1/audit` — administrator reads security and operational audit metadata.
 - `GET /api/iilp/v1/delivery-jobs` — administrator inspects the durable delivery outbox (filter with `?status=pending|processing|delivered|failed`).
+- `GET /api/iilp/v1/operations/metrics` — administrator receives queue totals, per-destination delivery/failure counts and success rates, retry-exhaustion totals, 24-hour completion rates, worker heartbeat data and evaluated operational alerts.
 - `POST /api/iilp/v1/partners/{partner_id}/destinations` and `GET` on the same path — administrators configure and inspect destination/message-type allowlists.
 - `delivery_worker.py` — leases ready jobs, calls an explicitly configured adapter, records acknowledgements, and retries failures with capped exponential backoff.
 - `POST /api/iilp/v1/partners/{partner_id}/revoke` — administrator revokes a partner token.
