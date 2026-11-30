@@ -129,7 +129,7 @@ def send_delivery(job: dict) -> dict:
     }
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     idempotency_key = hashlib.sha256(
-        (partner_id + "\\n" + message_id).encode("utf-8")
+        (partner_id + "\n" + message_id).encode("utf-8")
     ).hexdigest()
     try:
         credentials = json.loads(os.environ.get("IILP_DESTINATION_BEARER_TOKENS", "{}"))
@@ -145,7 +145,7 @@ def send_delivery(job: dict) -> dict:
     }
     bearer = credentials.get(job["destination"])
     if bearer is not None:
-        if not isinstance(bearer, str) or not bearer or "\\r" in bearer or "\\n" in bearer:
+        if not isinstance(bearer, str) or not bearer or "\r" in bearer or "\n" in bearer:
             raise AdapterConfigurationError("Destination bearer credential is invalid")
         headers["Authorization"] = "Bearer " + bearer
     status_code, response_body = _post_https(
