@@ -27,7 +27,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 ## 3. Database and recovery gates
 
 - Provision PostgreSQL with encryption in transit, private networking, automated backups and point-in-time recovery.
-- Run the gateway schema initialization against a disposable PostgreSQL instance first; validate all constraints, indexes, transactions and concurrent outbox claims.
+- Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its current tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback and concurrent increments; extend coverage to the complete gateway API, constraints, indexes and concurrent outbox claims before release.
 - Exercise partner registration, token revocation, message insertion, duplicate rejection, nonce replay rejection, retrieval isolation, quotas and audit writes against PostgreSQL.
 - Define and test a SQLite-to-PostgreSQL migration/export-import procedure if any local data must be retained. Do not assume the application migrates existing SQLite records automatically.
 - Perform a restore into a separate database and verify row counts, foreign keys, message ownership and outbox consistency before release.
@@ -38,7 +38,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 - Publish a versioned IILP envelope and compatibility policy; validate requests against the contract and reject unknown fields.
 - Enforce authenticated partner identity independently of the envelope's informational `source` field.
 - Require HMAC request signatures, bounded timestamps, one-time nonces, idempotent message IDs and partner-scoped reads.
-- Use the database-backed atomic partner usage counters for shared fixed-window per-minute and daily quotas; the counters are shared across gateway replicas and the usage reservation is committed with message/outbox insertion. Run the concurrent-writer tests and verify the same behavior against PostgreSQL before running multiple production replicas.
+- Use the database-backed atomic partner usage counters for shared fixed-window per-minute and daily quotas; the counters are shared across gateway replicas and the usage reservation is committed with message/outbox insertion. SQLite concurrency coverage exists, and PostgreSQL counter integration tests are now wired into GitHub Actions; require a successful PostgreSQL workflow run and full API-level concurrency coverage before running multiple production replicas.
 - Add destination allowlists and message-type authorization per partner. Never allow an arbitrary client-supplied destination to become an unrestricted outbound URL.
 - Enforce request and response timeouts, connection limits, payload limits and safe error handling.
 - Review audit event content and retention; never record credentials or full sensitive payloads.
@@ -68,9 +68,9 @@ Production launch is blocked until every applicable gate above has an owner, tes
 
 ## 8. First production validation sequence
 
-1. Provision a disposable PostgreSQL instance and run the gateway integration suite against it, including atomic usage-counter and concurrent outbox tests.
-2. Fix any PostgreSQL-specific failures and add concurrency tests for partner quotas, request limits and outbox claims.
-3. Implement atomic shared rate-limit/quota enforcement suitable for multiple gateway replicas.
+1. Obtain a successful run of the new PostgreSQL GitHub Actions workflow and fix any PostgreSQL-specific failures.
+2. Extend PostgreSQL integration coverage to partner registration, signed message submission, nonce replay protection, quota enforcement, audit writes and concurrent outbox claims.
+3. Introduce a reviewed, versioned migration process for both supported database backends and test upgrades from existing installations.
 4. Build and test one non-financial HTTPS adapter against a controlled test receiver.
 5. Add metrics, alerting, backup/restore evidence and deployment rollback.
 6. Complete independent security review before onboarding live partners or financial providers.
