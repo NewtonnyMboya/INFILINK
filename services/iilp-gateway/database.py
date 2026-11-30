@@ -177,12 +177,28 @@ def _migration_add_worker_heartbeats(conn) -> None:
     )
 
 
+def _migration_add_partner_destination_policies(conn) -> None:
+    """Create partner-scoped destination and message-type authorization policies."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS partner_destinations (
+            partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+            destination_key TEXT NOT NULL,
+            allowed_message_types TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(partner_id, destination_key)
+        )"""
+    )
+
+
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
 MIGRATIONS = (
     (2, "delivery_job_explicit_lease", _migration_add_delivery_job_lease),
     (3, "delivery_job_claim_fencing", _migration_add_delivery_job_fencing),
     (4, "worker_heartbeat_registry", _migration_add_worker_heartbeats),
+    (5, "partner_destination_authorization", _migration_add_partner_destination_policies),
 )
 
 
