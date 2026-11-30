@@ -352,6 +352,26 @@ def operational_alert_history() -> dict[str, list[dict[str, Any]]]:
     }
 
 
+@app.post("/api/iilp/v1/operations/alert-notifications/{job_id}/retry",
+          dependencies=[Depends(require_admin)])
+def retry_alert_notification(job_id: int) -> dict[str, Any]:
+    """Requeue only a permanently failed alert notification."""
+    current = iso_now()
+    with connect_db() as conn:
+        cursor = conn.execute(
+            """UPDATE alert_notification_jobs
+               SET status='pending', attempt_count=0, available_at=?,
+                   lease_expires_at=NULL, lease_token=NULL, last_error=NULL, updated_at=?
+               WHERE id=? AND status='failed'""",
+            (current, current, job_id),
+        )
+    if cursor.rowcount != 1:
+        raise HTTPException(status_code=404, detail="Failed alert notification not found.")
+    audit_event(None, "alert.notification.retry", "success",
+                f"Alert notification job {job_id} manually requeued")
+    return {"job_id": job_id, "status": "pending"}
+
+
 @app.post("/api/iilp/v1/partners", dependencies=[Depends(require_admin)], status_code=201)
 def create_partner(body: PartnerCreate) -> dict[str, Any]:
     token = secrets.token_urlsafe(32)
