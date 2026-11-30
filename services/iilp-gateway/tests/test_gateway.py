@@ -60,6 +60,15 @@ def register(client, partner_id, name):
     return token
 
 
+def configure_test_destination(client, partner_id, destination, message_types=None):
+    response = client.post(
+        f"/api/iilp/v1/partners/{partner_id}/destinations",
+        headers={"Authorization": "Bearer " + "A" * 48},
+        json={"destination_key": destination, "allowed_message_types": message_types or ["*"]},
+    )
+    assert response.status_code == 201, response.text
+
+
 def test_partner_message_is_private_and_revocable(tmp_path, monkeypatch):
     client = setup_client(tmp_path, monkeypatch)
     token_a = register(client, "partner-a", "Partner A")
@@ -175,6 +184,7 @@ def test_partner_rate_limit_and_daily_quota(tmp_path, monkeypatch):
     )
     assert response.status_code == 201
     token = response.json()["api_token"]
+    configure_test_destination(client, "partner-limits", "infilink-core")
 
     def message(message_id):
         return {
@@ -208,6 +218,7 @@ def test_partner_rate_limit_enforced(tmp_path, monkeypatch):
               "rate_limit_per_minute": 1, "daily_quota": 20},
     )
     token = response.json()["api_token"]
+    configure_test_destination(client, "partner-rate", "core")
     first = signed_post(client, token, {
         "messageId": "rate-msg-0001", "destination": "core", "messageType": "test",
         "timestamp": datetime.now(timezone.utc).isoformat(), "payload": {}
