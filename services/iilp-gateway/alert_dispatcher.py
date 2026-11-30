@@ -38,7 +38,8 @@ def stamp(value: datetime) -> str:
 
 def configured_channels() -> list[str]:
     channels = []
-    if os.getenv("IILP_ALERT_WEBHOOK_URL", "").strip():
+    if (os.getenv("IILP_ALERT_WEBHOOK_URL", "").strip()
+            and os.getenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "").strip()):
         channels.append("webhook")
     if all(os.getenv(name, "").strip() for name in (
         "IILP_ALERT_SMTP_HOST", "IILP_ALERT_EMAIL_FROM", "IILP_ALERT_EMAIL_TO"
