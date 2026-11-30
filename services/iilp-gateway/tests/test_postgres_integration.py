@@ -282,6 +282,10 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         row["version"] == 3 and row["name"] == "delivery_job_claim_fencing"
         for row in rows
     )
+    assert any(
+        row["version"] == 4 and row["name"] == "worker_heartbeat_registry"
+        for row in rows
+    )
     with database.connect_db("unused-postgres-path") as conn:
         columns = {row["column_name"] for row in conn.execute(
             """SELECT column_name FROM information_schema.columns
@@ -289,6 +293,9 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         ).fetchall()}
     assert "lease_expires_at" in columns
     assert "lease_token" in columns
+    with database.connect_db("unused-postgres-path") as conn:
+        heartbeat_table = conn.execute("SELECT to_regclass('worker_heartbeats') AS name").fetchone()
+    assert heartbeat_table["name"] == "worker_heartbeats"
 
 
 def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
@@ -299,7 +306,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db("unused-postgres-path") as conn:
             database.apply_migrations(
-                conn, ((4, "simulated_failure", broken_upgrade),)
+                conn, ((5, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db("unused-postgres-path") as conn:
@@ -310,5 +317,5 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()]
     assert table["name"] is None
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
 
