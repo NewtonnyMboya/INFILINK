@@ -583,3 +583,170 @@ def test_iilp_to_https_adapter_to_worker_delivery_cycle(tmp_path, monkeypatch):
     assert len(jobs.json()["jobs"]) == 1
     assert jobs.json()["jobs"][0]["message_id"] == "e2e-message-001"
     assert jobs.json()["jobs"][0]["status"] == "delivered"
+
+
+def _start_iilp_tls_test_receiver(tmp_path, monkeypatch, certificate_hostname):
+    """Start a real local TLS receiver; all network-policy overrides stay test-local."""
+    import http.server
+    import socket
+    import ssl
+    import subprocess
+    import threading
+
+    cert = tmp_path / "iilp-receiver-cert.pem"
+    key = tmp_path / "iilp-receiver-key.pem"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key), "-out", str(cert), "-days", "1",
+            "-subj", f"/CN={certificate_hostname}",
+            "-addext", f"subjectAltName=DNS:{certificate_hostname}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            received.append((self.path, json.loads(body), self.headers.get("Idempotency-Key")))
+            payload = json.dumps({
+                "messageId": "e2e-tls-message-001",
+                "status": "delivered",
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(certfile=str(cert), keyfile=str(key))
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    trusted_client_context = ssl.create_default_context(cafile=str(cert))
+    real_create_connection = socket.create_connection
+
+    def route_test_address(address, timeout=None, source_address=None):
+        host, port = address
+        if host == "203.0.113.10":
+            return real_create_connection(server.server_address, timeout, source_address)
+        return real_create_connection(address, timeout, source_address)
+
+    monkeypatch.setattr(https_adapter, "_HTTPS_PORT", server.server_address[1])
+    monkeypatch.setattr(
+        https_adapter.socket,
+        "getaddrinfo",
+        lambda host, port, type: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port))
+        ],
+    )
+    monkeypatch.setattr(https_adapter.socket, "create_connection", route_test_address)
+    monkeypatch.setattr(
+        https_adapter.ssl, "create_default_context", lambda: trusted_client_context
+    )
+    return server, thread, received
+
+
+def test_iilp_worker_delivers_through_real_tls_receiver(tmp_path, monkeypatch):
+    """Exercise signed API submission through worker and a real local TLS handshake."""
+    import https_adapter
+    import delivery_worker
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-real-tls", "Real TLS Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "e2e-tls-message-001",
+        "destination": "approved-adapter",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"invoiceId": "INV-TLS"},
+    })
+    assert accepted.status_code == 201
+
+    monkeypatch.setenv(
+        "IILP_DESTINATION_ENDPOINTS",
+        json.dumps({"approved-adapter": "https://receiver.example.test/iilp/messages"}),
+    )
+    monkeypatch.setenv("IILP_ALLOWED_DESTINATION_HOSTS", "receiver.example.test")
+    monkeypatch.setenv("IILP_DELIVERY_HTTP_TIMEOUT_SECONDS", "5")
+    server, thread, received = _start_iilp_tls_test_receiver(
+        tmp_path, monkeypatch, "receiver.example.test"
+    )
+    try:
+        assert delivery_worker.process_one(https_adapter.send_delivery)
+        assert len(received) == 1
+        path, request, idempotency_key = received[0]
+        assert path == "/iilp/messages"
+        assert request["messageId"] == "e2e-tls-message-001"
+        assert request["partnerId"] == "partner-real-tls"
+        assert request["payload"] == {"invoiceId": "INV-TLS"}
+        assert idempotency_key
+
+        jobs = client.get(
+            "/api/iilp/v1/delivery-jobs?status=delivered",
+            headers={"Authorization": "Bearer " + "A" * 48},
+        )
+        assert jobs.status_code == 200
+        assert len(jobs.json()["jobs"]) == 1
+        assert jobs.json()["jobs"][0]["message_id"] == "e2e-tls-message-001"
+        assert jobs.json()["jobs"][0]["status"] == "delivered"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_iilp_worker_retries_when_tls_hostname_verification_fails(tmp_path, monkeypatch):
+    """A trusted but wrong-host certificate must fail delivery and enter retry flow."""
+    import https_adapter
+    import delivery_worker
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-tls-retry", "TLS Retry Partner")
+    accepted = signed_post(client, token, {
+        "messageId": "e2e-tls-retry-001",
+        "destination": "approved-adapter",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"invoiceId": "INV-TLS-RETRY"},
+    })
+    assert accepted.status_code == 201
+
+    monkeypatch.setenv(
+        "IILP_DESTINATION_ENDPOINTS",
+        json.dumps({"approved-adapter": "https://receiver.example.test/iilp/messages"}),
+    )
+    monkeypatch.setenv("IILP_ALLOWED_DESTINATION_HOSTS", "receiver.example.test")
+    monkeypatch.setenv("IILP_DELIVERY_HTTP_TIMEOUT_SECONDS", "5")
+    server, thread, received = _start_iilp_tls_test_receiver(
+        tmp_path, monkeypatch, "wrong-host.example.test"
+    )
+    try:
+        assert delivery_worker.process_one(https_adapter.send_delivery)
+        assert received == []
+        jobs = client.get(
+            "/api/iilp/v1/delivery-jobs?status=pending",
+            headers={"Authorization": "Bearer " + "A" * 48},
+        )
+        assert jobs.status_code == 200
+        assert len(jobs.json()["jobs"]) == 1
+        job = jobs.json()["jobs"][0]
+        assert job["message_id"] == "e2e-tls-retry-001"
+        assert job["status"] == "pending"
+        assert job["attempt_count"] == 1
+        assert "AdapterDeliveryError" in job["last_error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
