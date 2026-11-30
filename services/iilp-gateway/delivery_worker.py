@@ -41,7 +41,7 @@ def claim_one():
                    ORDER BY id LIMIT 1"""
         if IS_POSTGRES:
             query += " FOR UPDATE SKIP LOCKED"
-        row = conn.execute(query, (stamp(current), stale_before)).fetchone()
+        row = conn.execute(query, (stamp(current), stamp(current))).fetchone()
         if row is None:
             return None
         attempt = row["attempt_count"] + 1
