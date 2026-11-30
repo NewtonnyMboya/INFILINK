@@ -1,0 +1,76 @@
+# IILP production readiness and release gates
+
+This document is the operational release checklist for the INFILINK IILP gateway. A healthy process or successful message-acceptance response is not evidence that the system is production-ready or that a downstream partner received a message.
+
+## 1. Deployment topology
+
+- Run the gateway on an INFILINK-controlled Linux VM or managed container host with a supported container runtime.
+- Put a maintained reverse proxy or load balancer in front of the service and require TLS 1.2 or newer for all public traffic.
+- Keep PostgreSQL on a private network. Permit connections only from the gateway and approved operators.
+- Run the delivery worker as a separate supervised process with restart-on-failure and bounded resource limits.
+- Keep administration endpoints behind a private network or strong operator access policy.
+- Do not use an Android/Termux session as the always-on production host.
+
+## 2. Required runtime configuration
+
+Set these values through the host's secret/configuration manager, not source control:
+
+- `IILP_ADMIN_KEY`: unique high-entropy administrator secret (at least 32 characters).
+- `IILP_TOKEN_PEPPER`: separate high-entropy token-hashing pepper; never reuse the admin key.
+- `IILP_DATABASE_URL`: PostgreSQL connection URL using a dedicated least-privilege database role and TLS.
+- `IILP_DELIVERY_ADAPTER`: approved Python module/function implementing authenticated HTTPS delivery.
+- `IILP_DELIVERY_MAX_ATTEMPTS`, `IILP_DELIVERY_LEASE_SECONDS`, and `IILP_DELIVERY_POLL_SECONDS`: reviewed retry and worker settings.
+- `IILP_MAX_MESSAGE_BYTES` and `IILP_MAX_CLOCK_SKEW_SECONDS`: reviewed protocol limits.
+
+Do not expose the admin key, token pepper, partner tokens, or database URL to browser code, logs, telemetry, or support tickets. Rotate credentials through a documented, tested procedure.
+
+## 3. Database and recovery gates
+
+- Provision PostgreSQL with encryption in transit, private networking, automated backups and point-in-time recovery.
+- Run the gateway schema initialization against a disposable PostgreSQL instance first; validate all constraints, indexes, transactions and concurrent outbox claims.
+- Exercise partner registration, token revocation, message insertion, duplicate rejection, nonce replay rejection, retrieval isolation, quotas and audit writes against PostgreSQL.
+- Define and test a SQLite-to-PostgreSQL migration/export-import procedure if any local data must be retained. Do not assume the application migrates existing SQLite records automatically.
+- Perform a restore into a separate database and verify row counts, foreign keys, message ownership and outbox consistency before release.
+- Define recovery-point and recovery-time objectives and record the restore evidence.
+
+## 4. Protocol and security gates
+
+- Publish a versioned IILP envelope and compatibility policy; validate requests against the contract and reject unknown fields.
+- Enforce authenticated partner identity independently of the envelope's informational `source` field.
+- Require HMAC request signatures, bounded timestamps, one-time nonces, idempotent message IDs and partner-scoped reads.
+- Replace the current per-process rate-limit/quota counting path with atomic shared enforcement before running multiple gateway instances. Test concurrent requests at the configured limit.
+- Add destination allowlists and message-type authorization per partner. Never allow an arbitrary client-supplied destination to become an unrestricted outbound URL.
+- Enforce request and response timeouts, connection limits, payload limits and safe error handling.
+- Review audit event content and retention; never record credentials or full sensitive payloads.
+- Complete dependency scanning, static analysis, secret scanning, penetration testing and an independent authorization/isolation review.
+
+## 5. Delivery adapter gates
+
+- Implement each provider adapter as a separately reviewed integration with an explicit destination allowlist.
+- Require TLS certificate validation, outbound authentication, strict timeouts and provider-side idempotency keys.
+- Treat delivery as successful only after a provider acknowledgement that can be correlated to the IILP message ID.
+- Distinguish accepted, queued, delivered, rejected and permanently failed states in APIs and operator dashboards.
+- Test provider timeouts, duplicate acknowledgements, transient errors, permanent errors, retry exhaustion and worker restarts.
+- Do not mark a message delivered merely because it was accepted by the gateway or placed in the outbox.
+- Obtain provider sandbox access, official API specifications and production approval before enabling bank, mobile-money or other financial adapters.
+
+## 6. Observability and operations
+
+- Export structured logs, request metrics, queue depth, oldest pending-job age, delivery latency, retry counts, authentication failures and database health.
+- Alert on sustained 5xx responses, elevated 401/403/429 rates, queue growth, failed jobs, database exhaustion and backup failures.
+- Configure log redaction, access controls, retention and time synchronization.
+- Document operator access, incident response, credential rotation, partner suspension, backup restoration and deployment rollback.
+- Test health checks, readiness checks and graceful shutdown for both gateway and worker.
+
+## 7. Release decision
+
+Production launch is blocked until every applicable gate above has an owner, test evidence and explicit approval. In particular, the current repository scaffold does not establish that a production PostgreSQL service has been validated, that shared rate limits are concurrency-safe, that a downstream delivery adapter exists, or that a financial provider is connected. Do not advertise live bank connectivity or end-to-end delivery until those capabilities have been implemented and verified.
+
+## 8. First production validation sequence
+
+1. Provision a disposable PostgreSQL instance and run the gateway integration suite against it.
+2. Fix any PostgreSQL-specific failures and add concurrency tests for partner quotas, request limits and outbox claims.
+3. Implement atomic shared rate-limit/quota enforcement suitable for multiple gateway replicas.
+4. Build and test one non-financial HTTPS adapter against a controlled test receiver.
+5. Add metrics, alerting, backup/restore evidence and deployment rollback.
+6. Complete independent security review before onboarding live partners or financial providers.
