@@ -311,9 +311,9 @@ def _start_real_tls_receiver(tmp_path, monkeypatch, certificate_hostname):
 
     monkeypatch.setattr(https_adapter, "_HTTPS_PORT", server.server_address[1])
     monkeypatch.setattr(
-        https_adapter.socket,
-        "getaddrinfo",
-        lambda host, port, type: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port))],
+        https_adapter,
+        "_public_addresses",
+        lambda host, port: ["203.0.113.10"],
     )
     monkeypatch.setattr(https_adapter.socket, "create_connection", route_validated_test_ip)
     monkeypatch.setattr(https_adapter.ssl, "create_default_context", lambda: client_context)
