@@ -249,3 +249,117 @@ def test_post_https_rejects_oversized_provider_response(monkeypatch):
             5,
         )
     assert instances[0].closed
+
+
+def _start_real_tls_receiver(tmp_path, monkeypatch, certificate_hostname):
+    import http.server
+    import socket
+    import ssl
+    import subprocess
+    import threading
+
+    cert = tmp_path / "receiver-cert.pem"
+    key = tmp_path / "receiver-key.pem"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key), "-out", str(cert), "-days", "1",
+            "-subj", f"/CN={certificate_hostname}",
+            "-addext", f"subjectAltName=DNS:{certificate_hostname}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            received.append((self.path, body, self.headers.get("X-IILP-Message-ID")))
+            response = json.dumps({
+                "messageId": "iilp-msg-000001",
+                "status": "delivered",
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(certfile=str(cert), keyfile=str(key))
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    client_context = ssl.create_default_context(cafile=str(cert))
+    real_create_connection = socket.create_connection
+
+    def route_validated_test_ip(address, timeout=None, source_address=None):
+        host, port = address
+        if host == "203.0.113.10":
+            return real_create_connection(server.server_address, timeout, source_address)
+        return real_create_connection(address, timeout, source_address)
+
+    monkeypatch.setattr(https_adapter, "_HTTPS_PORT", server.server_address[1])
+    monkeypatch.setattr(
+        https_adapter.socket,
+        "getaddrinfo",
+        lambda host, port, type: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port))],
+    )
+    monkeypatch.setattr(https_adapter.socket, "create_connection", route_validated_test_ip)
+    monkeypatch.setattr(https_adapter.ssl, "create_default_context", lambda: client_context)
+    return server, thread, received
+
+
+def test_real_tls_receiver_accepts_valid_hostname_and_returns_ack(tmp_path, monkeypatch):
+    server, thread, received = _start_real_tls_receiver(
+        tmp_path, monkeypatch, "receiver.example.test"
+    )
+    try:
+        status, body = https_adapter._post_https(
+            "https://receiver.example.test/iilp/messages?tenant=integration",
+            b'{"messageId":"iilp-msg-000001"}',
+            {"Content-Type": "application/json", "X-IILP-Message-ID": "iilp-msg-000001"},
+            5,
+        )
+        assert status == 200
+        assert json.loads(body) == {
+            "messageId": "iilp-msg-000001",
+            "status": "delivered",
+        }
+        assert len(received) == 1
+        assert received[0][0] == "/iilp/messages?tenant=integration"
+        assert json.loads(received[0][1])["messageId"] == "iilp-msg-000001"
+        assert received[0][2] == "iilp-msg-000001"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_real_tls_receiver_rejects_certificate_for_wrong_hostname(tmp_path, monkeypatch):
+    server, thread, received = _start_real_tls_receiver(
+        tmp_path, monkeypatch, "wrong.example.test"
+    )
+    try:
+        with pytest.raises(https_adapter.AdapterDeliveryError, match="HTTPS delivery failed"):
+            https_adapter._post_https(
+                "https://receiver.example.test/iilp/messages",
+                b'{"messageId":"iilp-msg-000001"}',
+                {"Content-Type": "application/json"},
+                5,
+            )
+        assert received == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
