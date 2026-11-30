@@ -96,6 +96,32 @@ def test_partner_message_is_private_and_revocable(tmp_path, monkeypatch):
     assert denied.status_code == 401
 
 
+def test_destination_and_message_type_authorization(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-policy", "Policy Partner")
+    message = {
+        "messageId": "policy-message-001",
+        "destination": "unknown-destination",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {},
+    }
+    denied_destination = signed_post(client, token, message)
+    assert denied_destination.status_code == 403
+
+    configured = client.post(
+        "/api/iilp/v1/partners/partner-policy/destinations",
+        headers={"Authorization": "Bearer " + "A" * 48},
+        json={"destination_key": "unknown-destination", "allowed_message_types": ["invoice.created"]},
+    )
+    assert configured.status_code == 201
+    denied_type = signed_post(client, token, {**message, "messageId": "policy-message-002",
+                                               "messageType": "invoice.cancelled"})
+    assert denied_type.status_code == 403
+    allowed = signed_post(client, token, {**message, "messageId": "policy-message-003"})
+    assert allowed.status_code == 201
+
+
 def test_admin_authentication_required(tmp_path, monkeypatch):
     client = setup_client(tmp_path, monkeypatch)
     response = client.get("/api/iilp/v1/partners")
@@ -462,7 +488,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(
-                conn, ((5, "simulated_failure", broken_upgrade),)
+                conn, ((6, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db(db_path) as conn:
@@ -477,7 +503,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
             ).fetchall()
         ]
     assert "migration_partial_probe" not in tables
-    assert versions == [1, 2, 3, 4]
+    assert versions == [1, 2, 3, 4, 5]
 
 
 def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
@@ -485,6 +511,6 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "IS_POSTGRES", False)
     monkeypatch.setattr(database, "DATABASE_URL", "")
     database.init_db(db_path)
-    with pytest.raises(RuntimeError, match="Missing migration 4"):
+    with pytest.raises(RuntimeError, match="Missing migration 6"):
         with database.connect_db(db_path) as conn:
-            database.apply_migrations(conn, ((5, "gap", lambda conn: None),))
+            database.apply_migrations(conn, ((7, "gap", lambda conn: None),))
