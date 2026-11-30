@@ -388,3 +388,28 @@ def test_post_https_wraps_connection_refusal_and_closes_connection(monkeypatch):
             "https://receiver.example.test/iilp/messages", b"{}", {}, 3
         )
     assert connection.closed
+
+
+def test_post_https_wraps_socket_timeout_and_closes_connection(monkeypatch):
+    class TimedOutConnection:
+        closed = False
+
+        def request(self, *args, **kwargs):
+            raise https_adapter.socket.timeout("timed out")
+
+        def close(self):
+            self.closed = True
+
+    connection = TimedOutConnection()
+    monkeypatch.setattr(
+        https_adapter, "_public_addresses", lambda host, port: ["203.0.113.10"]
+    )
+    monkeypatch.setattr(
+        https_adapter, "_PinnedHTTPSConnection", lambda *args: connection
+    )
+
+    with pytest.raises(https_adapter.AdapterDeliveryError, match="HTTPS delivery failed"):
+        https_adapter._post_https(
+            "https://receiver.example.test/iilp/messages", b"{}", {}, 2
+        )
+    assert connection.closed
