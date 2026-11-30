@@ -25,6 +25,19 @@ except ImportError:  # PostgreSQL driver is only required when PostgreSQL is sel
 INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + POSTGRES_INTEGRITY_ERRORS
 
 
+def increment_usage(conn, partner_id: str, window_kind: str, window_start: str) -> int:
+    """Atomically increment and return a partner usage counter across all replicas."""
+    row = conn.execute(
+        """INSERT INTO partner_usage(partner_id, window_kind, window_start, usage_count)
+           VALUES (?, ?, ?, 1)
+           ON CONFLICT(partner_id, window_kind, window_start)
+           DO UPDATE SET usage_count = partner_usage.usage_count + 1
+           RETURNING usage_count""",
+        (partner_id, window_kind, window_start),
+    ).fetchone()
+    return int(row["usage_count"])
+
+
 class PostgresConnection:
     """Small compatibility wrapper for the gateway's qmark-style SQL."""
 
@@ -115,6 +128,15 @@ def init_db(db_path: str) -> None:
                 created_at TEXT NOT NULL,
                 PRIMARY KEY(partner_id, nonce)
             );
+            CREATE TABLE IF NOT EXISTS partner_usage (
+                partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+                window_kind TEXT NOT NULL CHECK(window_kind IN ('minute','day')),
+                window_start TEXT NOT NULL,
+                usage_count INTEGER NOT NULL CHECK(usage_count > 0),
+                PRIMARY KEY(partner_id, window_kind, window_start)
+            );
+            CREATE INDEX IF NOT EXISTS idx_partner_usage_window
+                ON partner_usage(window_kind, window_start);
             CREATE TABLE IF NOT EXISTS audit_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 partner_id TEXT,
@@ -166,6 +188,13 @@ def init_db(db_path: str) -> None:
                 nonce TEXT NOT NULL, request_timestamp BIGINT NOT NULL, created_at TEXT NOT NULL,
                 PRIMARY KEY(partner_id, nonce)
             )""",
+            """CREATE TABLE IF NOT EXISTS partner_usage (
+                partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+                window_kind TEXT NOT NULL CHECK(window_kind IN ('minute','day')),
+                window_start TEXT NOT NULL, usage_count BIGINT NOT NULL CHECK(usage_count > 0),
+                PRIMARY KEY(partner_id, window_kind, window_start)
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_partner_usage_window ON partner_usage(window_kind, window_start)",
             """CREATE TABLE IF NOT EXISTS audit_events (
                 id BIGSERIAL PRIMARY KEY, partner_id TEXT, event_type TEXT NOT NULL,
                 outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL
