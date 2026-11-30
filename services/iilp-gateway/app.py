@@ -164,6 +164,63 @@ def health() -> dict[str, str]:
     return {"status": "ok", "service": "iilp-gateway", "version": APP_VERSION}
 
 
+@app.get("/ready")
+def readiness() -> dict[str, str]:
+    """Readiness probe: fail when the configured database is unavailable."""
+    try:
+        with connect_db() as conn:
+            conn.execute("SELECT 1").fetchone()
+            version = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations"
+            ).fetchone()["version"]
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Gateway database is unavailable.") from exc
+    return {"status": "ready", "database": "ok", "schema_version": str(version)}
+
+
+@app.get("/api/iilp/v1/operations/metrics", dependencies=[Depends(require_admin)])
+def operations_metrics() -> dict[str, Any]:
+    """Return queue and delivery metrics without exposing message payloads."""
+    with connect_db() as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS count FROM delivery_jobs GROUP BY status"
+        ).fetchall()
+        pending = conn.execute(
+            "SELECT created_at FROM delivery_jobs WHERE status='pending' ORDER BY created_at ASC LIMIT 1"
+        ).fetchone()
+        retried = conn.execute(
+            "SELECT COUNT(*) AS count FROM delivery_jobs WHERE attempt_count > 1"
+        ).fetchone()["count"]
+        workers = conn.execute(
+            """SELECT worker_id, hostname, status, started_at, last_seen_at
+               FROM worker_heartbeats ORDER BY last_seen_at DESC"""
+        ).fetchall()
+        delivered = conn.execute(
+            "SELECT created_at, updated_at FROM delivery_jobs WHERE status='delivered'"
+        ).fetchall()
+    counts = {name: 0 for name in ("pending", "processing", "delivered", "failed")}
+    counts.update({row["status"]: row["count"] for row in rows})
+    oldest_age = None
+    if pending:
+        oldest = datetime.fromisoformat(pending["created_at"])
+        oldest_age = max(0, int((utc_now() - oldest).total_seconds()))
+    latencies = []
+    for row in delivered:
+        try:
+            start = datetime.fromisoformat(row["created_at"])
+            end = datetime.fromisoformat(row["updated_at"])
+            latencies.append(max(0, (end - start).total_seconds()))
+        except (TypeError, ValueError):
+            continue
+    return {
+        "queue": counts,
+        "oldest_pending_age_seconds": oldest_age,
+        "jobs_retried": retried,
+        "average_delivery_latency_seconds": round(sum(latencies) / len(latencies), 3) if latencies else None,
+        "workers": [dict(row) for row in workers],
+    }
+
+
 @app.post("/api/iilp/v1/partners", dependencies=[Depends(require_admin)], status_code=201)
 def create_partner(body: PartnerCreate) -> dict[str, Any]:
     token = secrets.token_urlsafe(32)
@@ -312,6 +369,29 @@ async def submit_message(
         "status": "accepted",
         "received_at": received_at,
     }
+
+
+@app.post("/api/iilp/v1/delivery-jobs/{job_id}/retry", dependencies=[Depends(require_admin)])
+def retry_delivery_job(job_id: int) -> dict[str, Any]:
+    """Requeue a permanently failed job for an explicit operator retry."""
+    current = iso_now()
+    with connect_db() as conn:
+        cursor = conn.execute(
+            """UPDATE delivery_jobs
+               SET status='pending', available_at=?, last_error=NULL,
+                   lease_expires_at=NULL, lease_token=NULL, updated_at=?
+               WHERE id=? AND status='failed'""",
+            (current, current, job_id),
+        )
+        row = conn.execute(
+            "SELECT id, partner_id, message_id, status, attempt_count FROM delivery_jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    if cursor.rowcount != 1:
+        raise HTTPException(status_code=409, detail="Only a failed delivery job can be retried.")
+    audit_event(row["partner_id"], "delivery.operator_retry", "success",
+                f"Operator requeued delivery job {job_id}")
+    return dict(row)
 
 
 @app.get("/api/iilp/v1/delivery-jobs", dependencies=[Depends(require_admin)])
