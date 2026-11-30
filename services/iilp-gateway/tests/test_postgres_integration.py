@@ -409,3 +409,33 @@ def test_postgres_alert_transition_outbox_is_deduplicated(postgres_db, monkeypat
         ("resolved", "pending", "webhook"),
     ]
     assert (state["active"], state["transition_version"]) == (0, 2)
+
+
+def test_postgres_alert_notification_claims_are_unique_across_workers(postgres_db, monkeypatch):
+    import alert_dispatcher
+
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
+    with database.connect_db("unused-postgres-path") as conn:
+        existing = [
+            {"code": row["alert_code"], "severity": row["severity"], "message": row["message"]}
+            for row in conn.execute(
+                """SELECT alert_code, severity, message FROM operations_alert_states
+                   WHERE active=1"""
+            ).fetchall()
+        ]
+    batch = [{
+        "code": "pg-alert-claim-" + uuid.uuid4().hex[:16],
+        "severity": "warning",
+        "message": "Concurrent alert claim integration probe.",
+    } for _ in range(20)]
+    result = alert_dispatcher.synchronize_alerts(existing + batch)
+    assert result["fired"] == 20
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        claims = list(pool.map(lambda _: alert_dispatcher.claim_one(), range(20)))
+    claimed = [job for job in claims if job is not None]
+    claimed_ids = [job["job_id"] for job in claimed]
+    assert len(claimed_ids) == 20
+    assert len(set(claimed_ids)) == 20
+    for job in claimed:
+        assert alert_dispatcher._finish(job) is True
