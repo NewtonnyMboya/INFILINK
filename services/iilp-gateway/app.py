@@ -258,52 +258,53 @@ async def submit_message(
     if delta > MAX_CLOCK_SKEW_SECONDS:
         raise HTTPException(status_code=422, detail="Message timestamp is outside the allowed clock window.")
 
-    # Database-backed fixed windows are shared by every gateway replica. The
-    # atomic UPSERT prevents concurrent requests from bypassing partner limits.
+    # Reserve usage and enqueue the message in one database transaction.
+    # Atomic UPSERT counters are shared by all gateway replicas. An over-limit
+    # attempt commits its counter; duplicate messages roll back the reservation.
     now = utc_now()
     minute_window = str(int(now.timestamp()) // 60)
     day_window = now.date().isoformat()
-    with connect_db() as conn:
-        minute_count = increment_usage(conn, partner["partner_id"], "minute", minute_window)
-        daily_count = None
-        if minute_count <= partner.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT):
-            daily_count = increment_usage(conn, partner["partner_id"], "day", day_window)
-
-    if minute_count > partner.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT):
-        audit_event(partner["partner_id"], "message.rate_limit", "rejected", "Per-minute partner request limit exceeded")
-        raise HTTPException(status_code=429, detail="Partner request rate limit exceeded.")
-    if daily_count > partner.get("daily_quota", DEFAULT_DAILY_QUOTA):
-        audit_event(partner["partner_id"], "message.daily_quota", "rejected", "Daily partner message quota exceeded")
-        raise HTTPException(status_code=429, detail="Partner daily message quota exceeded.")
-
     payload_json = json.dumps(body.payload, separators=(",", ":"), sort_keys=True)
     received_at = iso_now()
+    rate_limited = False
+    daily_limited = False
     try:
         with connect_db() as conn:
-            conn.execute(
-                """INSERT INTO messages
-                   (partner_id, message_id, destination, message_type, timestamp,
-                    payload_json, received_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    partner["partner_id"],
-                    body.messageId,
-                    body.destination,
-                    body.messageType,
-                    timestamp.astimezone(timezone.utc).isoformat(),
-                    payload_json,
-                    received_at,
-                ),
-            )
-            conn.execute(
-                """INSERT INTO delivery_jobs
-                   (partner_id, message_id, status, attempt_count, available_at, created_at, updated_at)
-                   VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
-                (partner["partner_id"], body.messageId, received_at, received_at, received_at),
-            )
+            minute_count = increment_usage(conn, partner["partner_id"], "minute", minute_window)
+            if minute_count > partner.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT):
+                rate_limited = True
+            else:
+                daily_count = increment_usage(conn, partner["partner_id"], "day", day_window)
+                if daily_count > partner.get("daily_quota", DEFAULT_DAILY_QUOTA):
+                    daily_limited = True
+                else:
+                    conn.execute(
+                        """INSERT INTO messages
+                           (partner_id, message_id, destination, message_type, timestamp,
+                            payload_json, received_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            partner["partner_id"], body.messageId, body.destination,
+                            body.messageType, timestamp.astimezone(timezone.utc).isoformat(),
+                            payload_json, received_at,
+                        ),
+                    )
+                    conn.execute(
+                        """INSERT INTO delivery_jobs
+                           (partner_id, message_id, status, attempt_count, available_at, created_at, updated_at)
+                           VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
+                        (partner["partner_id"], body.messageId, received_at, received_at, received_at),
+                    )
     except INTEGRITY_ERRORS:
         audit_event(partner["partner_id"], "message.accepted", "duplicate", "Duplicate message identifier")
         raise HTTPException(status_code=409, detail="Duplicate messageId for this partner.")
+
+    if rate_limited:
+        audit_event(partner["partner_id"], "message.rate_limit", "rejected", "Per-minute partner request limit exceeded")
+        raise HTTPException(status_code=429, detail="Partner request rate limit exceeded.")
+    if daily_limited:
+        audit_event(partner["partner_id"], "message.daily_quota", "rejected", "Daily partner message quota exceeded")
+        raise HTTPException(status_code=429, detail="Partner daily message quota exceeded.")
     audit_event(partner["partner_id"],"message.accepted","success","IILP message accepted")
     return {
         "messageId": body.messageId,
