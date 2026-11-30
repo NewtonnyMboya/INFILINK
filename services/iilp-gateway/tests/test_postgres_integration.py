@@ -366,3 +366,38 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     assert table["name"] is None
     assert versions == [1, 2, 3, 4, 5, 6]
 
+
+
+def test_postgres_alert_transition_outbox_is_deduplicated(postgres_db, monkeypatch):
+    import alert_dispatcher
+
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
+    code = "pg-alert-" + uuid.uuid4().hex[:16]
+    alert = [{
+        "code": code,
+        "severity": "warning",
+        "message": "PostgreSQL alert integration probe.",
+    }]
+    first = alert_dispatcher.synchronize_alerts(alert)
+    repeated = alert_dispatcher.synchronize_alerts(alert)
+    assert first == {"fired": 1, "resolved": 0, "notifications_queued": 1}
+    assert repeated == {"fired": 0, "resolved": 0, "notifications_queued": 0}
+
+    resolved = alert_dispatcher.synchronize_alerts([])
+    assert resolved == {"fired": 0, "resolved": 1, "notifications_queued": 1}
+    with database.connect_db("unused-postgres-path") as conn:
+        jobs = conn.execute(
+            """SELECT event_type, status, channel FROM alert_notification_jobs
+               WHERE alert_code=? ORDER BY transition_version""",
+            (code,),
+        ).fetchall()
+        state = conn.execute(
+            "SELECT active, transition_version FROM operations_alert_states WHERE alert_code=?",
+            (code,),
+        ).fetchone()
+    assert [(row["event_type"], row["status"], row["channel"]) for row in jobs] == [
+        ("firing", "pending", "webhook"),
+        ("resolved", "pending", "webhook"),
+    ]
+    assert (state["active"], state["transition_version"]) == (0, 2)
