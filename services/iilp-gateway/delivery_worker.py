@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import threading
 import time
 import uuid
@@ -20,6 +22,8 @@ from database import IS_POSTGRES
 MAX_ATTEMPTS = int(os.getenv("IILP_DELIVERY_MAX_ATTEMPTS", "8"))
 LEASE_SECONDS = max(3, int(os.getenv("IILP_DELIVERY_LEASE_SECONDS", "300")))
 HEARTBEAT_SECONDS = max(1, LEASE_SECONDS / 3)
+WORKER_ID = os.getenv("IILP_WORKER_ID", uuid.uuid4().hex)
+WORKER_STARTED_AT = datetime.now(timezone.utc)
 
 
 def now():
@@ -157,6 +161,20 @@ def process_one(sender: Callable[[dict], None]) -> bool:
     return True
 
 
+def record_worker_heartbeat(status: str) -> None:
+    """Upsert this worker's liveness without storing secrets or payloads."""
+    current = stamp(datetime.now(timezone.utc))
+    with gateway.connect_db() as conn:
+        conn.execute(
+            """INSERT INTO worker_heartbeats(worker_id, hostname, status, started_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(worker_id) DO UPDATE SET
+                   hostname=excluded.hostname, status=excluded.status,
+                   last_seen_at=excluded.last_seen_at""",
+            (WORKER_ID, socket.gethostname(), status, stamp(WORKER_STARTED_AT), current),
+        )
+
+
 def main():
     import importlib
     adapter = os.getenv("IILP_DELIVERY_ADAPTER", "")
@@ -165,9 +183,22 @@ def main():
     module_name, function_name = adapter.split(":", 1)
     sender = getattr(importlib.import_module(module_name), function_name)
     poll_seconds = max(1, int(os.getenv("IILP_DELIVERY_POLL_SECONDS", "2")))
-    while True:
-        if not process_one(sender):
-            time.sleep(poll_seconds)
+    stopping = threading.Event()
+
+    def request_shutdown(signum, frame):
+        stopping.set()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    record_worker_heartbeat("running")
+    try:
+        while not stopping.is_set():
+            record_worker_heartbeat("running")
+            if not process_one(sender):
+                stopping.wait(poll_seconds)
+    finally:
+        record_worker_heartbeat("stopping")
+        record_worker_heartbeat("stopped")
 
 
 if __name__ == "__main__":
