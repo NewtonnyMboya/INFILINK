@@ -278,12 +278,17 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         row["version"] == 2 and row["name"] == "delivery_job_explicit_lease"
         for row in rows
     )
+    assert any(
+        row["version"] == 3 and row["name"] == "delivery_job_claim_fencing"
+        for row in rows
+    )
     with database.connect_db("unused-postgres-path") as conn:
         columns = {row["column_name"] for row in conn.execute(
             """SELECT column_name FROM information_schema.columns
                WHERE table_schema = current_schema() AND table_name = 'delivery_jobs'"""
         ).fetchall()}
     assert "lease_expires_at" in columns
+    assert "lease_token" in columns
 
 
 def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
@@ -305,5 +310,5 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()]
     assert table["name"] is None
-    assert versions == [1, 2]
+    assert versions == [1, 2, 3]
 
