@@ -253,3 +253,24 @@ def test_delivery_worker_retries_failed_delivery(tmp_path, monkeypatch):
     job = jobs.json()["jobs"][0]
     assert job["attempt_count"] == 1
     assert job["last_error"] == "TimeoutError: delivery adapter failed"
+
+
+def test_usage_counter_is_atomic_under_concurrent_writers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-concurrent", "Concurrent Partner")
+    # Ensure the partner exists before independent connections race on one window.
+    import database as db_module
+
+    db_path = str(tmp_path / "test.sqlite3")
+
+    def increment(_):
+        with db_module.connect_db(db_path) as conn:
+            return db_module.increment_usage(conn, "partner-concurrent", "minute", "test-window")
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        counts = list(pool.map(increment, range(48)))
+
+    assert sorted(counts) == list(range(1, 49))
+    assert token
