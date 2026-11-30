@@ -323,7 +323,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db("unused-postgres-path") as conn:
             database.apply_migrations(
-                conn, ((5, "simulated_failure", broken_upgrade),)
+                conn, ((6, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db("unused-postgres-path") as conn:
