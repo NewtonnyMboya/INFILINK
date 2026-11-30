@@ -68,7 +68,7 @@ def connect_db(db_path: str) -> Iterator[object]:
     conn = sqlite3.connect(db_path, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 15000")
     try:
         yield conn
         conn.commit()
@@ -82,6 +82,7 @@ def connect_db(db_path: str) -> Iterator[object]:
 def init_db(db_path: str) -> None:
     if not IS_POSTGRES:
         with connect_db(db_path) as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript("""
             CREATE TABLE IF NOT EXISTS partners (
                 partner_id TEXT PRIMARY KEY,
