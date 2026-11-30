@@ -356,7 +356,7 @@ def test_operator_can_retry_only_failed_delivery_jobs(tmp_path, monkeypatch):
     assert accepted.status_code == 201
     with gateway.connect_db() as conn:
         conn.execute(
-            """UPDATE delivery_jobs SET status='failed', last_error='permanent failure'
+            """UPDATE delivery_jobs SET status='failed', attempt_count=8, last_error='permanent failure'
                WHERE partner_id=? AND message_id=?""",
             ("partner-operator", "operator-retry-001"),
         )
@@ -366,6 +366,7 @@ def test_operator_can_retry_only_failed_delivery_jobs(tmp_path, monkeypatch):
     )
     assert retry.status_code == 200
     assert retry.json()["status"] == "pending"
+    assert retry.json()["attempt_count"] == 0
     again = client.post(
         "/api/iilp/v1/delivery-jobs/1/retry",
         headers={"Authorization": "Bearer " + "A" * 48},
