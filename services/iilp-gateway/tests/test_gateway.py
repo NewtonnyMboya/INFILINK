@@ -49,7 +49,15 @@ def register(client, partner_id, name):
         json={"partner_id": partner_id, "display_name": name},
     )
     assert response.status_code == 201
-    return response.json()["api_token"]
+    token = response.json()["api_token"]
+    for destination in ("infilink-core", "core", "approved-adapter"):
+        configured = client.post(
+            f"/api/iilp/v1/partners/{partner_id}/destinations",
+            headers={"Authorization": "Bearer " + "A" * 48},
+            json={"destination_key": destination, "allowed_message_types": ["*"]},
+        )
+        assert configured.status_code == 201, configured.text
+    return token
 
 
 def test_partner_message_is_private_and_revocable(tmp_path, monkeypatch):
