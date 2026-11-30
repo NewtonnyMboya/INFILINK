@@ -224,14 +224,14 @@ def claim_one() -> dict | None:
     expiry = stamp(current + timedelta(seconds=LEASE_SECONDS))
     token = uuid.uuid4().hex
     with gateway.connect_db() as conn:
-        if not IS_POSTGRES:
+        if not database.IS_POSTGRES:
             conn.execute("BEGIN IMMEDIATE")
         query = """SELECT id, alert_code, transition_version, channel, payload_json, attempt_count
                    FROM alert_notification_jobs
                    WHERE (status='pending' AND available_at<=?)
                       OR (status='processing' AND lease_expires_at<=?)
                    ORDER BY id LIMIT 1"""
-        if IS_POSTGRES:
+        if database.IS_POSTGRES:
             query += " FOR UPDATE SKIP LOCKED"
         row = conn.execute(query, (current_text, current_text)).fetchone()
         if row is None:
