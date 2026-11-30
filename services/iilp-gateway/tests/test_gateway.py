@@ -1047,3 +1047,32 @@ def test_alert_notification_failure_is_retried_with_safe_error(tmp_path, monkeyp
     assert row["attempt_count"] == 1
     assert row["last_error"] == "Notification channel delivery failed"
     assert "secret response body" not in row["last_error"]
+
+
+def test_alert_webhook_requires_allowlisted_https_and_uses_idempotency_key(tmp_path, monkeypatch):
+    setup_client(tmp_path, monkeypatch)
+    import alert_dispatcher
+
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://notify.example.org/hooks/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "notify.example.org")
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_BEARER_TOKEN", "webhook-secret")
+    captured = {}
+    def fake_post(url, body, headers, timeout):
+        captured.update({"url": url, "body": json.loads(body), "headers": headers, "timeout": timeout})
+        return 202, b""
+    monkeypatch.setattr(alert_dispatcher, "_post_https", fake_post)
+
+    payload = {
+        "event": "firing", "alert_code": "delivery_jobs_failed",
+        "severity": "critical", "message": "Failed jobs require review.",
+        "transition_version": 1, "occurred_at": datetime.now(timezone.utc).isoformat(),
+    }
+    alert_dispatcher._send_webhook(payload, "stable-event-key")
+    assert captured["url"] == "https://notify.example.org/hooks/iilp"
+    assert captured["headers"]["Idempotency-Key"] == "stable-event-key"
+    assert captured["headers"]["Authorization"] == "Bearer webhook-secret"
+    assert captured["body"] == payload
+
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "other.example.org")
+    with pytest.raises(ValueError, match="allowlisted"):
+        alert_dispatcher._send_webhook(payload, "stable-event-key")
