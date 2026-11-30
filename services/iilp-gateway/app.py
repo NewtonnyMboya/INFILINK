@@ -196,7 +196,7 @@ def operations_metrics() -> dict[str, Any]:
                FROM worker_heartbeats ORDER BY last_seen_at DESC"""
         ).fetchall()
         delivered = conn.execute(
-            "SELECT created_at, updated_at FROM delivery_jobs WHERE status='delivered'"
+            "SELECT created_at, updated_at FROM delivery_jobs WHERE status='delivered' ORDER BY id DESC LIMIT 1000"
         ).fetchall()
     counts = {name: 0 for name in ("pending", "processing", "delivered", "failed")}
     counts.update({row["status"]: row["count"] for row in rows})
@@ -378,7 +378,7 @@ def retry_delivery_job(job_id: int) -> dict[str, Any]:
     with connect_db() as conn:
         cursor = conn.execute(
             """UPDATE delivery_jobs
-               SET status='pending', available_at=?, last_error=NULL,
+               SET status='pending', attempt_count=0, available_at=?, last_error=NULL,
                    lease_expires_at=NULL, lease_token=NULL, updated_at=?
                WHERE id=? AND status='failed'""",
             (current, current, job_id),
