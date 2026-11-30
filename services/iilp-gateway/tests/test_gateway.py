@@ -587,6 +587,7 @@ def test_iilp_to_https_adapter_to_worker_delivery_cycle(tmp_path, monkeypatch):
 
 def _start_iilp_tls_test_receiver(tmp_path, monkeypatch, certificate_hostname):
     """Start a real local TLS receiver; all network-policy overrides stay test-local."""
+    import https_adapter
     import http.server
     import socket
     import ssl
