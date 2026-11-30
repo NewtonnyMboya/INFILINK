@@ -131,15 +131,27 @@ def send_delivery(job: dict) -> dict:
     idempotency_key = hashlib.sha256(
         (partner_id + "\\n" + message_id).encode("utf-8")
     ).hexdigest()
+    try:
+        credentials = json.loads(os.environ.get("IILP_DESTINATION_BEARER_TOKENS", "{}"))
+    except json.JSONDecodeError as exc:
+        raise AdapterConfigurationError("IILP_DESTINATION_BEARER_TOKENS must be valid JSON") from exc
+    if not isinstance(credentials, dict):
+        raise AdapterConfigurationError("IILP_DESTINATION_BEARER_TOKENS must be a JSON object")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Idempotency-Key": idempotency_key,
+        "X-IILP-Message-ID": message_id,
+    }
+    bearer = credentials.get(job["destination"])
+    if bearer is not None:
+        if not isinstance(bearer, str) or not bearer or "\\r" in bearer or "\\n" in bearer:
+            raise AdapterConfigurationError("Destination bearer credential is invalid")
+        headers["Authorization"] = "Bearer " + bearer
     status_code, response_body = _post_https(
         endpoint,
         body,
-        {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Idempotency-Key": idempotency_key,
-            "X-IILP-Message-ID": message_id,
-        },
+        headers,
         timeout,
     )
     if status_code < 200 or status_code >= 300:
