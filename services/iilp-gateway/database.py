@@ -192,6 +192,45 @@ def _migration_add_partner_destination_policies(conn) -> None:
     )
 
 
+def _migration_add_alert_notification_outbox(conn) -> None:
+    """Persist alert lifecycle transitions and deduplicated notification jobs."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS operations_alert_states (
+            alert_code TEXT PRIMARY KEY,
+            severity TEXT NOT NULL,
+            message TEXT NOT NULL,
+            active INTEGER NOT NULL CHECK(active IN (0,1)),
+            transition_version INTEGER NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            resolved_at TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS alert_notification_jobs (
+            id BIGSERIAL PRIMARY KEY,
+            alert_code TEXT NOT NULL REFERENCES operations_alert_states(alert_code),
+            transition_version INTEGER NOT NULL,
+            event_type TEXT NOT NULL CHECK(event_type IN ('firing','resolved')),
+            channel TEXT NOT NULL CHECK(channel IN ('webhook','email')),
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','processing','delivered','failed')),
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            available_at TEXT NOT NULL,
+            lease_expires_at TEXT,
+            lease_token TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(alert_code, transition_version, channel)
+        )"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_alert_notification_ready
+           ON alert_notification_jobs(status, available_at, id)"""
+    )
+
+
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
 MIGRATIONS = (
@@ -199,6 +238,7 @@ MIGRATIONS = (
     (3, "delivery_job_claim_fencing", _migration_add_delivery_job_fencing),
     (4, "worker_heartbeat_registry", _migration_add_worker_heartbeats),
     (5, "partner_destination_authorization", _migration_add_partner_destination_policies),
+    (6, "alert_notification_outbox", _migration_add_alert_notification_outbox),
 )
 
 
