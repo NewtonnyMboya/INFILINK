@@ -141,6 +141,7 @@ def process_one(sender: Callable[[dict], None]) -> bool:
             try:
                 if not renew_lease(job["job_id"], job["lease_token"]):
                     return
+                record_worker_heartbeat("running")
             except Exception:
                 # Final fenced updates still prevent stale state transitions.
                 return
