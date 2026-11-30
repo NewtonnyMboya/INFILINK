@@ -229,3 +229,36 @@ def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypa
         assert first.status_code == 201, first.text
         assert second.status_code == 429
         assert "daily message quota" in second.json()["detail"].lower()
+
+
+def test_postgres_outbox_claims_are_unique_across_workers(postgres_db, monkeypatch):
+    """FOR UPDATE SKIP LOCKED must prevent workers claiming the same job."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+    import delivery_worker
+
+    monkeypatch.setattr(delivery_worker, "IS_POSTGRES", True)
+    now = datetime.now(timezone.utc).isoformat()
+    expected = 24
+    with database.connect_db("unused-postgres-path") as conn:
+        for index in range(expected):
+            message_id = f"pg-claim-{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                """INSERT INTO messages
+                   (partner_id, message_id, destination, message_type, timestamp, payload_json, received_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (postgres_db, message_id, "test-sink", "claim.test", now, "{}", now),
+            )
+            conn.execute(
+                """INSERT INTO delivery_jobs
+                   (partner_id, message_id, status, attempt_count, available_at, created_at, updated_at)
+                   VALUES (?, ?, 'pending', 0, ?, ?, ?)""",
+                (postgres_db, message_id, now, now, now),
+            )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        claims = list(pool.map(lambda _: delivery_worker.claim_one(), range(expected)))
+
+    claimed_ids = [job["job_id"] for job in claims if job is not None]
+    assert len(claimed_ids) == expected
+    assert len(set(claimed_ids)) == expected
