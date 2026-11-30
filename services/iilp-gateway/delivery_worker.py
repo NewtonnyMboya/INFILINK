@@ -78,9 +78,9 @@ def renew_lease(job_id: int, lease_token: str) -> bool:
     with gateway.connect_db() as conn:
         cursor = conn.execute(
             """UPDATE delivery_jobs SET lease_expires_at=?, updated_at=?
-               WHERE id=? AND status='processing' AND lease_token=?""",
+               WHERE id=? AND status='processing' AND lease_token=? AND lease_expires_at>?""",
             (stamp(current + timedelta(seconds=LEASE_SECONDS)), stamp(current),
-             job_id, lease_token),
+             job_id, lease_token, stamp(current)),
         )
         return cursor.rowcount == 1
 
@@ -92,8 +92,8 @@ def _mark_delivered(job: dict) -> bool:
             """UPDATE delivery_jobs
                SET status='delivered', last_error=NULL, updated_at=?,
                    lease_expires_at=NULL, lease_token=NULL
-               WHERE id=? AND status='processing' AND lease_token=?""",
-            (current, job["job_id"], job["lease_token"]),
+               WHERE id=? AND status='processing' AND lease_token=? AND lease_expires_at>?""",
+            (current, job["job_id"], job["lease_token"], current),
         )
     if cursor.rowcount != 1:
         return False
@@ -116,8 +116,8 @@ def _mark_failure(job: dict, exc: Exception) -> bool:
             """UPDATE delivery_jobs
                SET status=?, available_at=?, last_error=?, updated_at=?,
                    lease_expires_at=NULL, lease_token=NULL
-               WHERE id=? AND status='processing' AND lease_token=?""",
-            (state, available, error, current, job["job_id"], job["lease_token"]),
+               WHERE id=? AND status='processing' AND lease_token=? AND lease_expires_at>?""",
+            (state, available, error, current, job["job_id"], job["lease_token"], current),
         )
     if cursor.rowcount != 1:
         return False
