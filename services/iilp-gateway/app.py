@@ -23,7 +23,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, init_db as database_init_db
+from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, increment_usage, init_db as database_init_db
 from sentinel_client import emit_sentinel_event
 
 APP_VERSION = "0.1.0"
@@ -246,16 +246,6 @@ async def submit_message(
     except HTTPException as exc:
         audit_event(partner["partner_id"], "message.signature", "rejected", exc.detail)
         raise
-    with connect_db() as conn:
-        recent = conn.execute("SELECT COUNT(*) n FROM request_nonces WHERE partner_id=? AND request_timestamp>=?", (partner["partner_id"],int(time.time())-60)).fetchone()["n"]
-        today = utc_now().date().isoformat()
-        accepted_today = conn.execute("SELECT COUNT(*) n FROM messages WHERE partner_id=? AND received_at>=?", (partner["partner_id"],today+"T00:00:00+00:00")).fetchone()["n"]
-    if recent > partner.get("rate_limit_per_minute",DEFAULT_RATE_LIMIT):
-        audit_event(partner["partner_id"],"message.rate_limit","rejected","Per-minute partner request limit exceeded")
-        raise HTTPException(status_code=429,detail="Partner request rate limit exceeded.")
-    if accepted_today >= partner.get("daily_quota",DEFAULT_DAILY_QUOTA):
-        audit_event(partner["partner_id"],"message.daily_quota","rejected","Daily partner message quota exceeded")
-        raise HTTPException(status_code=429,detail="Partner daily message quota exceeded.")
     try:
         body = MessageEnvelope.model_validate_json(raw)
     except Exception as exc:
@@ -267,6 +257,24 @@ async def submit_message(
     delta = abs((utc_now() - timestamp.astimezone(timezone.utc)).total_seconds())
     if delta > MAX_CLOCK_SKEW_SECONDS:
         raise HTTPException(status_code=422, detail="Message timestamp is outside the allowed clock window.")
+
+    # Database-backed fixed windows are shared by every gateway replica. The
+    # atomic UPSERT prevents concurrent requests from bypassing partner limits.
+    now = utc_now()
+    minute_window = str(int(now.timestamp()) // 60)
+    day_window = now.date().isoformat()
+    with connect_db() as conn:
+        minute_count = increment_usage(conn, partner["partner_id"], "minute", minute_window)
+        daily_count = None
+        if minute_count <= partner.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT):
+            daily_count = increment_usage(conn, partner["partner_id"], "day", day_window)
+
+    if minute_count > partner.get("rate_limit_per_minute", DEFAULT_RATE_LIMIT):
+        audit_event(partner["partner_id"], "message.rate_limit", "rejected", "Per-minute partner request limit exceeded")
+        raise HTTPException(status_code=429, detail="Partner request rate limit exceeded.")
+    if daily_count > partner.get("daily_quota", DEFAULT_DAILY_QUOTA):
+        audit_event(partner["partner_id"], "message.daily_quota", "rejected", "Daily partner message quota exceeded")
+        raise HTTPException(status_code=429, detail="Partner daily message quota exceeded.")
 
     payload_json = json.dumps(body.payload, separators=(",", ":"), sort_keys=True)
     received_at = iso_now()
@@ -294,7 +302,7 @@ async def submit_message(
                 (partner["partner_id"], body.messageId, received_at, received_at, received_at),
             )
     except INTEGRITY_ERRORS:
-        audit_event(partner["partner_id"],"message.accepted","duplicate","Duplicate message identifier")
+        audit_event(partner["partner_id"], "message.accepted", "duplicate", "Duplicate message identifier")
         raise HTTPException(status_code=409, detail="Duplicate messageId for this partner.")
     audit_event(partner["partner_id"],"message.accepted","success","IILP message accepted")
     return {
