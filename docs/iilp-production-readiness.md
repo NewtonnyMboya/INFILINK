@@ -29,7 +29,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 - Provision PostgreSQL with encryption in transit, private networking, automated backups and point-in-time recovery.
 - Run the dedicated GitHub Actions PostgreSQL integration workflow against a disposable PostgreSQL 16 service. Its tests cover schema bootstrap, usage-counter UPSERT behavior, transaction rollback, concurrent increments, partner registration, signed message submission, nonce replay rejection, duplicate message rejection, partner-scoped retrieval, outbox enqueue, audit writes, daily quota enforcement and unique concurrent outbox claims.
 - Exercise partner registration, token revocation, message insertion, duplicate rejection, nonce replay rejection, retrieval isolation, quotas and audit writes against PostgreSQL.
-- Maintain a schema migration registry on both SQLite and PostgreSQL. Version 1 records adoption of the existing idempotently bootstrapped schema; version 2 adds explicit delivery-job lease expiry, and version 3 adds per-claim fencing tokens plus a lease-expiry lookup index. Delivery workers renew leases during long-running adapter calls; completion and retry updates are conditional on the current claim token, preventing an expired worker from overwriting a reclaimed job. The runner applies ordered forward migrations atomically, serializes PostgreSQL startup with an advisory transaction lock and SQLite startup with an immediate write transaction, and rejects version gaps or databases newer than the code. Migration failures must roll back DDL and registry updates.
+- Maintain a schema migration registry on both SQLite and PostgreSQL. Version 1 records adoption of the existing idempotently bootstrapped schema; version 2 adds explicit delivery-job lease expiry, and version 3 adds per-claim fencing tokens plus a lease-expiry lookup index, and version 4 adds a worker heartbeat registry. Delivery workers renew leases during long-running adapter calls; completion and retry updates are conditional on the current claim token, preventing an expired worker from overwriting a reclaimed job. The runner applies ordered forward migrations atomically, serializes PostgreSQL startup with an advisory transaction lock and SQLite startup with an immediate write transaction, and rejects version gaps or databases newer than the code. Migration failures must roll back DDL and registry updates.
 - Define and test a SQLite-to-PostgreSQL migration/export-import procedure if any local data must be retained. Do not assume the application migrates existing SQLite records automatically.
 - Perform a restore into a separate database and verify row counts, foreign keys, message ownership and outbox consistency before release.
 - Define recovery-point and recovery-time objectives and record the restore evidence.
@@ -57,11 +57,14 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 
 ## 6. Observability and operations
 
-- Export structured logs, request metrics, queue depth, oldest pending-job age, delivery latency, retry counts, authentication failures and database health.
+- Export structured logs, request metrics, queue depth, oldest pending-job age, delivery latency, retry counts, authentication failures and database health. The admin-only operations metrics endpoint reports queue counts, oldest pending age, retry volume, average delivery latency and worker heartbeat records.
+- Monitor worker heartbeat freshness against an operational threshold; a persisted `stopped` record is not a substitute for a live process monitor.
+- Use `/health` for process liveness and `/ready` for database-backed readiness. Configure the orchestrator to stop routing traffic when readiness fails.
+- Permit operators to requeue only permanently failed delivery jobs through the authenticated retry endpoint; record every manual retry in the audit log.
 - Alert on sustained 5xx responses, elevated 401/403/429 rates, queue growth, failed jobs, database exhaustion and backup failures.
 - Configure log redaction, access controls, retention and time synchronization.
 - Document operator access, incident response, credential rotation, partner suspension, backup restoration and deployment rollback.
-- Test health checks, readiness checks and graceful shutdown for both gateway and worker.
+- Test health checks, readiness checks, worker heartbeat freshness, operator retries and graceful shutdown for both gateway and worker. SIGTERM/SIGINT stop the worker from claiming additional jobs; an in-flight adapter call is allowed to finish, and forced termination relies on lease expiry and recovery.
 
 ## 7. Release decision
 
