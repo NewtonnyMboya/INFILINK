@@ -149,6 +149,17 @@ class PartnerCreate(BaseModel):
     daily_quota: int = Field(default=10000, ge=1, le=10000000)
 
 
+class DestinationPolicyCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    destination_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
+    allowed_message_types: list[str] = Field(min_length=1, max_length=100)
+    enabled: bool = True
+
+    @classmethod
+    def validate_message_types(cls, values):
+        return values
+
+
 class MessageEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     messageId: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
@@ -287,6 +298,48 @@ def revoke_partner(partner_id: str) -> dict[str, str]:
     return {"partner_id": partner_id, "status": "revoked"}
 
 
+@app.post("/api/iilp/v1/partners/{partner_id}/destinations", dependencies=[Depends(require_admin)], status_code=201)
+def configure_partner_destination(partner_id: str, body: DestinationPolicyCreate) -> dict[str, Any]:
+    """Create or replace a partner's destination/message-type allowlist."""
+    message_types = sorted(set(body.allowed_message_types))
+    if any(not isinstance(item, str) or not item or len(item) > 128 for item in message_types):
+        raise HTTPException(status_code=422, detail="Invalid allowed message type.")
+    if "*" in message_types and len(message_types) != 1:
+        raise HTTPException(status_code=422, detail="Wildcard must be the only allowed message type.")
+    current = iso_now()
+    with connect_db() as conn:
+        partner = conn.execute("SELECT partner_id FROM partners WHERE partner_id=?", (partner_id,)).fetchone()
+        if partner is None:
+            raise HTTPException(status_code=404, detail="Partner not found.")
+        conn.execute(
+            """INSERT INTO partner_destinations
+               (partner_id, destination_key, allowed_message_types, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(partner_id, destination_key) DO UPDATE SET
+                 allowed_message_types=excluded.allowed_message_types,
+                 enabled=excluded.enabled, updated_at=excluded.updated_at""",
+            (partner_id, body.destination_key, json.dumps(message_types), int(body.enabled), current, current),
+        )
+    audit_event(partner_id, "destination.policy.updated", "success",
+                f"Destination policy updated for {body.destination_key}")
+    return {"partner_id": partner_id, "destination_key": body.destination_key,
+            "allowed_message_types": message_types, "enabled": body.enabled}
+
+
+@app.get("/api/iilp/v1/partners/{partner_id}/destinations", dependencies=[Depends(require_admin)])
+def list_partner_destinations(partner_id: str) -> dict[str, list[dict[str, Any]]]:
+    with connect_db() as conn:
+        rows = conn.execute(
+            """SELECT destination_key, allowed_message_types, enabled, created_at, updated_at
+               FROM partner_destinations WHERE partner_id=? ORDER BY destination_key""",
+            (partner_id,),
+        ).fetchall()
+    return {"destinations": [
+        {**dict(row), "allowed_message_types": json.loads(row["allowed_message_types"]),
+         "enabled": bool(row["enabled"])} for row in rows
+    ]}
+
+
 @app.post("/api/iilp/v1/partner/messages", status_code=201)
 async def submit_message(
     request: Request,
@@ -314,6 +367,22 @@ async def submit_message(
     delta = abs((utc_now() - timestamp.astimezone(timezone.utc)).total_seconds())
     if delta > MAX_CLOCK_SKEW_SECONDS:
         raise HTTPException(status_code=422, detail="Message timestamp is outside the allowed clock window.")
+
+    with connect_db() as conn:
+        policy = conn.execute(
+            """SELECT allowed_message_types FROM partner_destinations
+               WHERE partner_id=? AND destination_key=? AND enabled=1""",
+            (partner["partner_id"], body.destination),
+        ).fetchone()
+    if policy is None:
+        audit_event(partner["partner_id"], "message.destination", "rejected",
+                    "Destination is not enabled for this partner")
+        raise HTTPException(status_code=403, detail="Destination is not authorized for this partner.")
+    allowed_types = json.loads(policy["allowed_message_types"])
+    if "*" not in allowed_types and body.messageType not in allowed_types:
+        audit_event(partner["partner_id"], "message.type", "rejected",
+                    "Message type is not allowed for this destination")
+        raise HTTPException(status_code=403, detail="Message type is not authorized for this destination.")
 
     # Reserve usage and enqueue the message in one database transaction.
     # Atomic UPSERT counters are shared by all gateway replicas. An over-limit
