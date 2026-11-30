@@ -401,7 +401,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(
-                conn, ((3, "simulated_failure", broken_upgrade),)
+                conn, ((4, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db(db_path) as conn:
@@ -416,7 +416,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
             ).fetchall()
         ]
     assert "migration_partial_probe" not in tables
-    assert versions == [1, 2]
+    assert versions == [1, 2, 3]
 
 
 def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
