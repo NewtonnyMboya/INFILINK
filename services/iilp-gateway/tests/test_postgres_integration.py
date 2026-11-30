@@ -169,3 +169,63 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
             headers=admin_headers,
         )
         assert any(event["event_type"] == "message.accepted" for event in audit.json()["events"])
+
+
+def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    import secrets
+    import time
+    from datetime import datetime, timezone
+
+    from fastapi.testclient import TestClient
+    import app as gateway
+
+    monkeypatch.setattr(gateway, "ADMIN_KEY", "A" * 48)
+    monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
+    monkeypatch.setattr(gateway, "DB_PATH", "unused-postgres-path")
+
+    with TestClient(gateway.app) as client:
+        registered = client.post(
+            "/api/iilp/v1/partners",
+            headers={"Authorization": "Bearer " + "A" * 48},
+            json={
+                "partner_id": "pg-quota-" + uuid.uuid4().hex[:12],
+                "display_name": "PostgreSQL Quota Partner",
+                "rate_limit_per_minute": 50,
+                "daily_quota": 1,
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        token = registered.json()["api_token"]
+
+        def submit(message_id):
+            body = {
+                "messageId": message_id,
+                "destination": "infilink-core",
+                "messageType": "quota.test",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "payload": {},
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = secrets.token_urlsafe(18)
+            canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+            signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
+            return client.post(
+                "/api/iilp/v1/partner/messages",
+                content=raw,
+                headers={
+                    "Authorization": "Bearer " + token,
+                    "X-IILP-Timestamp": timestamp,
+                    "X-IILP-Nonce": nonce,
+                    "X-IILP-Signature": signature,
+                },
+            )
+
+        first = submit("pg-quota-first-" + uuid.uuid4().hex[:8])
+        second = submit("pg-quota-second-" + uuid.uuid4().hex[:8])
+        assert first.status_code == 201, first.text
+        assert second.status_code == 429
+        assert "daily message quota" in second.json()["detail"].lower()
