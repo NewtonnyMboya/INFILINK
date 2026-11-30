@@ -18,7 +18,11 @@ Set these values through the host's secret/configuration manager, not source con
 - `IILP_ADMIN_KEY`: unique high-entropy administrator secret (at least 32 characters).
 - `IILP_TOKEN_PEPPER`: separate high-entropy token-hashing pepper; never reuse the admin key.
 - `IILP_DATABASE_URL`: PostgreSQL connection URL using a dedicated least-privilege database role and TLS.
-- `IILP_DELIVERY_ADAPTER`: approved Python module/function implementing authenticated HTTPS delivery.
+- `IILP_DELIVERY_ADAPTER`: approved Python module/function; the bundled adapter entry point is `https_adapter:send_delivery`.
+- `IILP_DESTINATION_ENDPOINTS`: secret/config-managed JSON mapping of opaque destination keys to approved HTTPS endpoint URLs.
+- `IILP_ALLOWED_DESTINATION_HOSTS`: comma-separated exact hostname allowlist for outbound destinations.
+- `IILP_DESTINATION_BEARER_TOKENS`: optional secret-managed JSON mapping of destination keys to provider bearer credentials; never commit or log values.
+- `IILP_DELIVERY_HTTP_TIMEOUT_SECONDS`: bounded outbound HTTPS timeout (1–60 seconds).
 - `IILP_DELIVERY_MAX_ATTEMPTS`, `IILP_DELIVERY_LEASE_SECONDS`, and `IILP_DELIVERY_POLL_SECONDS`: reviewed retry and worker settings.
 - `IILP_MAX_MESSAGE_BYTES` and `IILP_MAX_CLOCK_SKEW_SECONDS`: reviewed protocol limits.
 
@@ -47,9 +51,11 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 
 ## 5. Delivery adapter gates
 
-- Implement each provider adapter as a separately reviewed integration with an explicit destination allowlist.
-- Require TLS certificate validation, outbound authentication, strict timeouts and provider-side idempotency keys.
-- Treat delivery as successful only after a provider acknowledgement that can be correlated to the IILP message ID.
+- The bundled `https_adapter.py` provides an HTTPS transport contract for the worker. It accepts only deployment-configured endpoint URLs keyed by opaque destination names, requires an exact hostname allowlist, resolves and rejects non-public IP addresses, pins the socket to a validated IP while verifying TLS against the original hostname, rejects redirects, and enforces a bounded timeout.
+- Configure provider credentials outside source control using `IILP_DESTINATION_BEARER_TOKENS`; confirm the provider-specific authentication scheme before production use.
+- Require each partner to have an enabled database destination policy and permitted message type before a message enters the outbox. Deployment endpoint configuration and partner authorization are separate controls; both must be correct.
+- Require TLS certificate validation, provider-approved outbound authentication, strict timeouts and provider-side idempotency keys. The bundled adapter sends a stable `Idempotency-Key` derived from partner ID and IILP message ID.
+- Treat delivery as successful only after a 2xx JSON provider acknowledgement with the exact IILP `messageId` and an allowed acknowledgement status (`accepted` or `delivered`). Distinguish provider acceptance from final business completion.
 - Distinguish accepted, queued, delivered, rejected and permanently failed states in APIs and operator dashboards.
 - Test provider timeouts, duplicate acknowledgements, transient errors, permanent errors, retry exhaustion and worker restarts. Verify heartbeat renewal, expired-lease recovery and stale-claim fencing on both database backends; use the stable IILP message/job ID as the downstream idempotency key to mitigate duplicate external sends after a worker crash.
 - Do not mark a message delivered merely because it was accepted by the gateway or placed in the outbox.
@@ -75,6 +81,6 @@ Production launch is blocked until every applicable gate above has an owner, tes
 1. Obtain a successful run of the new PostgreSQL GitHub Actions workflow and fix any PostgreSQL-specific failures.
 2. Extend PostgreSQL integration coverage to concurrent outbox claims, partner revocation, rate-limit races and the remaining gateway operations.
 3. Continue adding immutable, ordered forward migrations; test each schema change against fresh installs, repeat upgrades, legacy adoption and rollback/recovery on both database backends.
-4. Build and test one non-financial HTTPS adapter against a controlled test receiver, with DNS/IP egress controls and provider acknowledgement validation.
+4. Run the bundled HTTPS adapter contract tests, then validate it against a provider-controlled sandbox. Confirm outbound egress controls, provider authentication, idempotency semantics, acknowledgement format and duplicate/retry behavior. The current automated tests mock the network boundary and do not prove live connectivity.
 5. Add metrics, alerting, backup/restore evidence and deployment rollback.
 6. Complete independent security review before onboarding live partners or financial providers.
