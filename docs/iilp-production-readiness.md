@@ -38,7 +38,7 @@ Do not expose the admin key, token pepper, partner tokens, or database URL to br
 - Publish a versioned IILP envelope and compatibility policy; validate requests against the contract and reject unknown fields.
 - Enforce authenticated partner identity independently of the envelope's informational `source` field.
 - Require HMAC request signatures, bounded timestamps, one-time nonces, idempotent message IDs and partner-scoped reads.
-- Replace the current per-process rate-limit/quota counting path with atomic shared enforcement before running multiple gateway instances. Test concurrent requests at the configured limit.
+- Use the database-backed atomic partner usage counters for shared fixed-window per-minute and daily quotas; the counters are shared across gateway replicas and the usage reservation is committed with message/outbox insertion. Run the concurrent-writer tests and verify the same behavior against PostgreSQL before running multiple production replicas.
 - Add destination allowlists and message-type authorization per partner. Never allow an arbitrary client-supplied destination to become an unrestricted outbound URL.
 - Enforce request and response timeouts, connection limits, payload limits and safe error handling.
 - Review audit event content and retention; never record credentials or full sensitive payloads.
@@ -68,7 +68,7 @@ Production launch is blocked until every applicable gate above has an owner, tes
 
 ## 8. First production validation sequence
 
-1. Provision a disposable PostgreSQL instance and run the gateway integration suite against it.
+1. Provision a disposable PostgreSQL instance and run the gateway integration suite against it, including atomic usage-counter and concurrent outbox tests.
 2. Fix any PostgreSQL-specific failures and add concurrency tests for partner quotas, request limits and outbox claims.
 3. Implement atomic shared rate-limit/quota enforcement suitable for multiple gateway replicas.
 4. Build and test one non-financial HTTPS adapter against a controlled test receiver.
