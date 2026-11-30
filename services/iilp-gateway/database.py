@@ -264,7 +264,6 @@ def init_db(db_path: str) -> None:
             if "daily_quota" not in columns:
                 conn.execute("ALTER TABLE partners ADD COLUMN daily_quota INTEGER NOT NULL DEFAULT 10000")
             _record_schema_baseline(conn)
-        apply_migrations(conn)
             conn.commit()
             apply_migrations(conn)
         return
@@ -321,3 +320,4 @@ def init_db(db_path: str) -> None:
         for statement in statements:
             conn.execute(statement)
         _record_schema_baseline(conn)
+        apply_migrations(conn)
