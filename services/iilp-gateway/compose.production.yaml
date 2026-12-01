@@ -1,0 +1,127 @@
+name: infilink-iilp
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: infilink-iilp-gateway:local
+    env_file:
+      - ${IILP_RUNTIME_ENV_FILE:-/etc/infilink/iilp-gateway.env}
+    environment:
+      IILP_DATABASE_URL: ${IILP_DATABASE_URL:?Set IILP_DATABASE_URL in the protected deployment env file}
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+    ports:
+      - "${IILP_GATEWAY_BIND:-127.0.0.1}:8080:8080"
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8080/ready', timeout=3); assert r.status == 200"
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  delivery-worker:
+    image: infilink-iilp-gateway:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - ${IILP_RUNTIME_ENV_FILE:-/etc/infilink/iilp-gateway.env}
+    environment:
+      IILP_DATABASE_URL: ${IILP_DATABASE_URL:?Set IILP_DATABASE_URL in the protected deployment env file}
+      IILP_WORKER_ID: iilp-delivery-worker-1
+      IILP_DELIVERY_ADAPTER: https_adapter:send_delivery
+    command: ["python", "delivery_worker.py"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 360s
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import app; from datetime import datetime, timezone; row=None; ctx=app.connect_db(); conn=ctx.__enter__(); row=conn.execute(\"SELECT status,last_seen_at FROM worker_heartbeats WHERE worker_id=?\", ('iilp-delivery-worker-1',)).fetchone(); ctx.__exit__(None,None,None); seen=row['last_seen_at'] if row else None; seen=seen if isinstance(seen,datetime) else datetime.fromisoformat(str(seen).replace('Z','+00:00')) if seen else None; assert row and row['status']=='running' and seen and (datetime.now(timezone.utc)-seen.replace(tzinfo=timezone.utc) if seen.tzinfo is None else datetime.now(timezone.utc)-seen).total_seconds()<45"
+      interval: 20s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  alert-dispatcher:
+    image: infilink-iilp-gateway:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - ${IILP_RUNTIME_ENV_FILE:-/etc/infilink/iilp-gateway.env}
+    environment:
+      IILP_DATABASE_URL: ${IILP_DATABASE_URL:?Set IILP_DATABASE_URL in the protected deployment env file}
+    command: ["python", "alert_dispatcher.py"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 90s
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, app; assert any(b'alert_dispatcher.py' in open('/proc/'+p+'/cmdline','rb').read() for p in os.listdir('/proc') if p.isdigit()); exec("with app.connect_db() as c: c.execute('SELECT 1').fetchone()")
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

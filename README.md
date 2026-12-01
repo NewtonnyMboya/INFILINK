@@ -11,6 +11,12 @@ Independent infrastructure for the INFILINK platform and the International InfiL
 - Integrate external financial and enterprise systems through isolated adapters.
 - Keep deployment, data ownership, secrets and operational controls under INFILINK's control.
 
+## IILP protocol specification
+
+- [IILP 1.0 protocol specification](docs/protocol/IILP-1.0.md)
+- [IILP logical addressing 1.0](docs/protocol/IILP-addressing-1.0.md)
+- [IILP Global Service Registry 1.0](docs/protocol/IILP-service-registry-1.0.md)
+
 ## Repository layout
 
 - `services/iilp-gateway/` — IILP gateway service scaffold and implementation notes.
@@ -54,3 +60,11 @@ Sentinel is an initial implementation scaffold, not yet deployed or connected to
 - `apps/web/` — Next.js App Router and TypeScript application foundation for the INFILINK commercial control plane.
 - Local setup and environment configuration: `apps/web/README.md`.
 - The initial UI shell and health endpoint are scaffolding only. Keycloak OIDC, tenant authorization, live gateway metrics, billing and production deployment must be configured and tested before use.
+
+
+IILP gateway federation peer governance and signed handshake are documented in [the federation specification](docs/protocol/IILP-gateway-federation-1.0.md) and [gateway operations guide](services/iilp-gateway/README.md#gateway-federation-phase-3).
+
+
+Federated message routing and the durable gateway inbox are documented in the [IILP Federated Messaging 1.0 specification](docs/protocol/IILP-federated-messaging-1.0.md) and [gateway operations guide](services/iilp-gateway/README.md#federated-message-delivery).
+
+Logical service route governance and partner-scoped routing authorization are implemented in [the IILP gateway operations guide](services/iilp-gateway/README.md#governed-service-routing-phase-5).

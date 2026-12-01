@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import threading
 import time
 import uuid
@@ -20,6 +22,8 @@ from database import IS_POSTGRES
 MAX_ATTEMPTS = int(os.getenv("IILP_DELIVERY_MAX_ATTEMPTS", "8"))
 LEASE_SECONDS = max(3, int(os.getenv("IILP_DELIVERY_LEASE_SECONDS", "300")))
 HEARTBEAT_SECONDS = max(1, LEASE_SECONDS / 3)
+WORKER_ID = os.getenv("IILP_WORKER_ID", uuid.uuid4().hex)
+WORKER_STARTED_AT = datetime.now(timezone.utc)
 
 
 def now():
@@ -57,7 +61,7 @@ def claim_one():
             (attempt, stamp(current), lease_expiry, lease_token, row["id"]),
         )
         message = conn.execute(
-            """SELECT destination, message_type, timestamp, payload_json
+            """SELECT destination, message_type, timestamp, payload_json, logical_address, route_kind
                FROM messages WHERE partner_id=? AND message_id=?""",
             (row["partner_id"], row["message_id"]),
         ).fetchone()
@@ -69,6 +73,8 @@ def claim_one():
         "lease_token": lease_token, "destination": message["destination"],
         "message_type": message["message_type"], "timestamp": message["timestamp"],
         "payload": json.loads(message["payload_json"]),
+        "logical_address": message["logical_address"],
+        "route_kind": message["route_kind"],
     }
 
 
@@ -137,6 +143,7 @@ def process_one(sender: Callable[[dict], None]) -> bool:
             try:
                 if not renew_lease(job["job_id"], job["lease_token"]):
                     return
+                record_worker_heartbeat("running")
             except Exception:
                 # Final fenced updates still prevent stale state transitions.
                 return
@@ -157,17 +164,41 @@ def process_one(sender: Callable[[dict], None]) -> bool:
     return True
 
 
+def record_worker_heartbeat(status: str) -> None:
+    """Upsert this worker's liveness without storing secrets or payloads."""
+    current = stamp(datetime.now(timezone.utc))
+    with gateway.connect_db() as conn:
+        conn.execute(
+            """INSERT INTO worker_heartbeats(worker_id, hostname, status, started_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(worker_id) DO UPDATE SET
+                   hostname=excluded.hostname, status=excluded.status,
+                   last_seen_at=excluded.last_seen_at""",
+            (WORKER_ID, socket.gethostname(), status, stamp(WORKER_STARTED_AT), current),
+        )
+
+
 def main():
-    import importlib
-    adapter = os.getenv("IILP_DELIVERY_ADAPTER", "")
-    if ":" not in adapter:
-        raise SystemExit("Set IILP_DELIVERY_ADAPTER=module:function to an approved HTTPS delivery adapter.")
-    module_name, function_name = adapter.split(":", 1)
-    sender = getattr(importlib.import_module(module_name), function_name)
+    from routing_adapter import send_delivery as sender
+    # Local adapter configuration is checked only when a local job is dispatched;
+    # a federated-only worker must be able to start without a local adapter.
     poll_seconds = max(1, int(os.getenv("IILP_DELIVERY_POLL_SECONDS", "2")))
-    while True:
-        if not process_one(sender):
-            time.sleep(poll_seconds)
+    stopping = threading.Event()
+
+    def request_shutdown(signum, frame):
+        stopping.set()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    record_worker_heartbeat("running")
+    try:
+        while not stopping.is_set():
+            record_worker_heartbeat("running")
+            if not process_one(sender):
+                stopping.wait(poll_seconds)
+    finally:
+        record_worker_heartbeat("stopping")
+        record_worker_heartbeat("stopped")
 
 
 if __name__ == "__main__":

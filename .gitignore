@@ -26,3 +26,6 @@ coverage/
 .DS_Store
 .idea/
 .vscode/
+
+# SQLite runtime databases
+*.sqlite3

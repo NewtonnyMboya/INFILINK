@@ -27,6 +27,8 @@ def postgres_db(monkeypatch):
         raise RuntimeError("IILP_TEST_POSTGRES_URL must target a dedicated *_test database")
     monkeypatch.setattr(database, "DATABASE_URL", POSTGRES_URL)
     monkeypatch.setattr(database, "IS_POSTGRES", True)
+    import app as gateway
+    monkeypatch.setattr(gateway, "DATABASE_IS_POSTGRES", True)
     database.init_db("unused-postgres-path")
     partner_id = "pg-test-" + uuid.uuid4().hex[:24]
     with database.connect_db("unused-postgres-path") as conn:
@@ -114,18 +116,26 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
                 },
             )
             assert response.status_code == 201, response.text
-            return response.json()["api_token"]
+            token = response.json()["api_token"]
+            for destination in ("infilink-core", "test-sink"):
+                configured = client.post(
+                    f"/api/iilp/v1/partners/{partner_id}/destinations",
+                    headers=admin_headers,
+                    json={"destination_key": destination, "allowed_message_types": ["*"]},
+                )
+                assert configured.status_code == 201, configured.text
+            return token
 
         token_a = register("pg-api-a-" + uuid.uuid4().hex[:8], "PostgreSQL Partner A")
         partner_a = client.get("/api/iilp/v1/partners", headers=admin_headers).json()["partners"]
         partner_a_id = next(p["partner_id"] for p in partner_a if p["display_name"] == "PostgreSQL Partner A")
         token_b = register("pg-api-b-" + uuid.uuid4().hex[:8], "PostgreSQL Partner B")
 
-        def submit(token, message_id, nonce=None):
+        def submit(token, message_id, nonce=None, destination="infilink-core", message_type="integration.test"):
             body = {
                 "messageId": message_id,
-                "destination": "infilink-core",
-                "messageType": "integration.test",
+                "destination": destination,
+                "messageType": message_type,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "payload": {"verified": True},
             }
@@ -148,6 +158,23 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
         message_id = "pg-api-message-" + uuid.uuid4().hex[:12]
         accepted, replay_nonce, _ = submit(token_a, message_id)
         assert accepted.status_code == 201, accepted.text
+
+        policy_update = client.post(
+            f"/api/iilp/v1/partners/{partner_a_id}/destinations",
+            headers=admin_headers,
+            json={"destination_key": "test-sink", "allowed_message_types": ["invoice.created"]},
+        )
+        assert policy_update.status_code == 201, policy_update.text
+        denied_destination, _, _ = submit(
+            token_a, "pg-api-denied-destination-" + uuid.uuid4().hex[:8],
+            destination="unconfigured-sink",
+        )
+        assert denied_destination.status_code == 403
+        denied_type, _, _ = submit(
+            token_a, "pg-api-denied-type-" + uuid.uuid4().hex[:8],
+            destination="test-sink", message_type="invoice.cancelled",
+        )
+        assert denied_type.status_code == 403
 
         replay, _, _ = submit(token_a, "pg-api-replay-" + uuid.uuid4().hex[:8], replay_nonce)
         assert replay.status_code == 409
@@ -216,6 +243,12 @@ def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypa
         )
         assert registered.status_code == 201, registered.text
         token = registered.json()["api_token"]
+        configured = client.post(
+            f"/api/iilp/v1/partners/{registered.json()['partner_id']}/destinations",
+            headers={"Authorization": "Bearer " + "A" * 48},
+            json={"destination_key": "infilink-core", "allowed_message_types": ["*"]},
+        )
+        assert configured.status_code == 201, configured.text
 
         def submit(message_id):
             body = {
@@ -308,6 +341,18 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         row["version"] == 3 and row["name"] == "delivery_job_claim_fencing"
         for row in rows
     )
+    assert any(
+        row["version"] == 4 and row["name"] == "worker_heartbeat_registry"
+        for row in rows
+    )
+    assert any(
+        row["version"] == 5 and row["name"] == "partner_destination_authorization"
+        for row in rows
+    )
+    assert any(
+        row["version"] == 7 and row["name"] == "governed_iilp_service_registry"
+        for row in rows
+    )
     with database.connect_db("unused-postgres-path") as conn:
         columns = {row["column_name"] for row in conn.execute(
             """SELECT column_name FROM information_schema.columns
@@ -315,6 +360,31 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         ).fetchall()}
     assert "lease_expires_at" in columns
     assert "lease_token" in columns
+    with database.connect_db("unused-postgres-path") as conn:
+        heartbeat_table = conn.execute("SELECT to_regclass('worker_heartbeats') AS name").fetchone()
+    assert heartbeat_table["name"] == "worker_heartbeats"
+    with database.connect_db("unused-postgres-path") as conn:
+        policy_table = conn.execute("SELECT to_regclass('partner_destinations') AS name").fetchone()
+    assert policy_table["name"] == "partner_destinations"
+    with database.connect_db("unused-postgres-path") as conn:
+        alert_table = conn.execute("SELECT to_regclass('alert_notification_jobs') AS name").fetchone()
+        alert_state_table = conn.execute("SELECT to_regclass('operations_alert_states') AS name").fetchone()
+    assert alert_table["name"] == "alert_notification_jobs"
+    assert alert_state_table["name"] == "operations_alert_states"
+    with database.connect_db("unused-postgres-path") as conn:
+        service_table = conn.execute("SELECT to_regclass('iilp_services') AS name").fetchone()
+    assert service_table["name"] == "iilp_services"
+    with database.connect_db("unused-postgres-path") as conn:
+        peer_table = conn.execute("SELECT to_regclass('federation_peers') AS name").fetchone()
+        nonce_table = conn.execute("SELECT to_regclass('federation_nonces') AS name").fetchone()
+    assert peer_table["name"] == "federation_peers"
+    assert nonce_table["name"] == "federation_nonces"
+    with database.connect_db("unused-postgres-path") as conn:
+        inbox_table = conn.execute("SELECT to_regclass('federation_inbox') AS name").fetchone()
+    assert inbox_table["name"] == "federation_inbox"
+    with database.connect_db("unused-postgres-path") as conn:
+        routes_table = conn.execute("SELECT to_regclass('iilp_service_routes') AS name").fetchone()
+    assert routes_table["name"] == "iilp_service_routes"
 
 
 def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
@@ -325,7 +395,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db("unused-postgres-path") as conn:
             database.apply_migrations(
-                conn, ((4, "simulated_failure", broken_upgrade),)
+                conn, ((12, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db("unused-postgres-path") as conn:
@@ -336,7 +406,132 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()]
     assert table["name"] is None
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+
+
+def test_postgres_alert_transition_outbox_is_deduplicated(postgres_db, monkeypatch):
+    import alert_dispatcher
+
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
+    code = "pg-alert-" + uuid.uuid4().hex[:16]
+    alert = {
+        "code": code,
+        "severity": "warning",
+        "message": "PostgreSQL alert integration probe.",
+    }
+    with database.connect_db("unused-postgres-path") as conn:
+        existing = [
+            {"code": row["alert_code"], "severity": row["severity"], "message": row["message"]}
+            for row in conn.execute(
+                """SELECT alert_code, severity, message FROM operations_alert_states
+                   WHERE active=1"""
+            ).fetchall()
+        ]
+    first = alert_dispatcher.synchronize_alerts(existing + [alert])
+    repeated = alert_dispatcher.synchronize_alerts(existing + [alert])
+    assert first == {"fired": 1, "resolved": 0, "notifications_queued": 1}
+    assert repeated == {"fired": 0, "resolved": 0, "notifications_queued": 0}
+
+    resolved = alert_dispatcher.synchronize_alerts(existing)
+    assert resolved == {"fired": 0, "resolved": 1, "notifications_queued": 1}
+    with database.connect_db("unused-postgres-path") as conn:
+        jobs = conn.execute(
+            """SELECT event_type, status, channel FROM alert_notification_jobs
+               WHERE alert_code=? ORDER BY transition_version""",
+            (code,),
+        ).fetchall()
+        state = conn.execute(
+            "SELECT active, transition_version FROM operations_alert_states WHERE alert_code=?",
+            (code,),
+        ).fetchone()
+    assert [(row["event_type"], row["status"], row["channel"]) for row in jobs] == [
+        ("firing", "pending", "webhook"),
+        ("resolved", "pending", "webhook"),
+    ]
+    assert (state["active"], state["transition_version"]) == (0, 2)
+
+
+def test_postgres_alert_notification_claims_are_unique_across_workers(postgres_db, monkeypatch):
+    import alert_dispatcher
+
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.net")
+    with database.connect_db("unused-postgres-path") as conn:
+        existing = [
+            {"code": row["alert_code"], "severity": row["severity"], "message": row["message"]}
+            for row in conn.execute(
+                """SELECT alert_code, severity, message FROM operations_alert_states
+                   WHERE active=1"""
+            ).fetchall()
+        ]
+    batch = [{
+        "code": "pg-alert-claim-" + uuid.uuid4().hex[:16],
+        "severity": "warning",
+        "message": "Concurrent alert claim integration probe.",
+    } for _ in range(20)]
+    result = alert_dispatcher.synchronize_alerts(existing + batch)
+    assert result["fired"] == 20
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        claims = list(pool.map(lambda _: alert_dispatcher.claim_one(), range(20)))
+    claimed = [job for job in claims if job is not None]
+    claimed_ids = [job["job_id"] for job in claimed]
+    assert len(claimed_ids) == 20
+    assert len(set(claimed_ids)) == 20
+    for job in claimed:
+        assert alert_dispatcher._finish(job) is True
+
+
+
+def test_postgres_alert_dispatcher_retries_and_redacts_failures(postgres_db, monkeypatch):
+    import uuid
+    from datetime import datetime, timedelta, timezone
+    import alert_dispatcher
+
+    monkeypatch.setattr(alert_dispatcher, "MAX_ATTEMPTS", 2)
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.test/hook")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.test")
+    alert_code = "pg_alert_" + uuid.uuid4().hex[:10]
+    # This test owns the alert outbox state in the disposable integration DB.
+    # Clear earlier tests' jobs so process_one() deterministically claims this job.
+    with database.connect_db("unused-postgres-path") as conn:
+        conn.execute("DELETE FROM alert_notification_jobs")
+        conn.execute("DELETE FROM operations_alert_states")
+    result = alert_dispatcher.synchronize_alerts([{
+        "code": alert_code,
+        "severity": "critical",
+        "message": "PostgreSQL alert dispatcher retry test",
+    }])
+    assert result == {"fired": 1, "resolved": 0, "notifications_queued": 1}
+
+    def fail_delivery(channel, payload, event_key):
+        raise RuntimeError("simulated provider secret must not be stored")
+
+    monkeypatch.setattr(alert_dispatcher, "send_notification", fail_delivery)
+    assert alert_dispatcher.process_one()
+    with database.connect_db("unused-postgres-path") as conn:
+        first = conn.execute(
+            "SELECT status, attempt_count, last_error FROM alert_notification_jobs WHERE alert_code=?",
+            (alert_code,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE alert_notification_jobs SET available_at=? WHERE alert_code=?",
+            ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), alert_code),
+        )
+    assert first["status"] == "pending"
+    assert first["attempt_count"] == 1
+    assert "simulated provider secret" not in first["last_error"]
+
+    assert alert_dispatcher.process_one()
+    with database.connect_db("unused-postgres-path") as conn:
+        final = conn.execute(
+            "SELECT status, attempt_count, last_error FROM alert_notification_jobs WHERE alert_code=?",
+            (alert_code,),
+        ).fetchone()
+    assert final["status"] == "failed"
+    assert final["attempt_count"] == 2
+    assert final["last_error"] == "Notification delivery retry budget exhausted"
 
 
 
@@ -346,6 +541,7 @@ def test_postgres_gateway_api_enforces_partner_rate_limit_concurrently(postgres_
     import json
     import secrets
     import time
+    from datetime import datetime, timezone
     from concurrent.futures import ThreadPoolExecutor
     from datetime import datetime, timezone
 
@@ -359,11 +555,12 @@ def test_postgres_gateway_api_enforces_partner_rate_limit_concurrently(postgres_
     monkeypatch.setattr(gateway, "utc_now", lambda: fixed_now)
 
     with TestClient(gateway.app) as client:
+        partner_id = "pg-rate-race-" + uuid.uuid4().hex[:12]
         registered = client.post(
             "/api/iilp/v1/partners",
             headers={"Authorization": "Bearer " + "A" * 48},
             json={
-                "partner_id": "pg-rate-race-" + uuid.uuid4().hex[:12],
+                "partner_id": partner_id,
                 "display_name": "PostgreSQL Rate Race",
                 "rate_limit_per_minute": 1,
                 "daily_quota": 100,
@@ -371,6 +568,12 @@ def test_postgres_gateway_api_enforces_partner_rate_limit_concurrently(postgres_
         )
         assert registered.status_code == 201, registered.text
         token = registered.json()["api_token"]
+        configured = client.post(
+            f"/api/iilp/v1/partners/{partner_id}/destinations",
+            headers={"Authorization": "Bearer " + "A" * 48},
+            json={"destination_key": "infilink-core", "allowed_message_types": ["*"]},
+        )
+        assert configured.status_code == 201, configured.text
 
         def submit(index):
             body = {
@@ -453,9 +656,9 @@ def test_postgres_outbox_fences_expired_worker_acknowledgements(postgres_db, mon
 
 
 def test_postgres_migration_runner_rejects_version_gaps(postgres_db):
-    with database.connect_db("unused-postgres-path") as conn:
-        conn.execute("DELETE FROM schema_migrations WHERE version = 3")
-
+    # The expected failure exits the connection context exceptionally, rolling
+    # back the deliberate gap so this shared disposable database stays usable.
     with pytest.raises(RuntimeError, match="Missing migration 3"):
         with database.connect_db("unused-postgres-path") as conn:
-            database.apply_migrations(conn, ((4, "gap", lambda conn: None),))
+            conn.execute("DELETE FROM schema_migrations WHERE version = 3")
+            database.apply_migrations(conn)

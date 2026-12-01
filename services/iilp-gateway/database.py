@@ -164,11 +164,204 @@ def _migration_add_delivery_job_fencing(conn) -> None:
     )
 
 
+def _migration_add_worker_heartbeats(conn) -> None:
+    """Persist worker liveness for operator monitoring."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS worker_heartbeats (
+            worker_id TEXT PRIMARY KEY,
+            hostname TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('running','stopping','stopped')),
+            started_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL
+        )"""
+    )
+
+
+def _migration_add_partner_destination_policies(conn) -> None:
+    """Create partner-scoped destination and message-type authorization policies."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS partner_destinations (
+            partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+            destination_key TEXT NOT NULL,
+            allowed_message_types TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(partner_id, destination_key)
+        )"""
+    )
+
+
+def _migration_add_service_registry(conn) -> None:
+    """Create the governed logical service registry; registrations begin pending."""
+    id_column = "BIGSERIAL PRIMARY KEY" if IS_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS iilp_services (
+            id {id_column},
+            service_id TEXT NOT NULL UNIQUE,
+            logical_address TEXT NOT NULL UNIQUE,
+            partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE,
+            service_name TEXT NOT NULL,
+            service_type TEXT NOT NULL,
+            protocol_versions TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','active','suspended','retired')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            verified_at TEXT,
+            verified_by TEXT
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_iilp_services_partner_status ON iilp_services(partner_id, status)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_iilp_services_address_status ON iilp_services(logical_address, status)"
+    )
+
+
+def _migration_add_alert_notification_outbox(conn) -> None:
+    """Persist alert lifecycle transitions and deduplicated notification jobs."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS operations_alert_states (
+            alert_code TEXT PRIMARY KEY,
+            severity TEXT NOT NULL,
+            message TEXT NOT NULL,
+            active INTEGER NOT NULL CHECK(active IN (0,1)),
+            transition_version INTEGER NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            resolved_at TEXT
+        )"""
+    )
+    id_column = "BIGSERIAL PRIMARY KEY" if IS_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS alert_notification_jobs (
+            id {id_column},
+            alert_code TEXT NOT NULL REFERENCES operations_alert_states(alert_code),
+            transition_version INTEGER NOT NULL,
+            event_type TEXT NOT NULL CHECK(event_type IN ('firing','resolved')),
+            channel TEXT NOT NULL CHECK(channel IN ('webhook','email')),
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','processing','delivered','failed')),
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            available_at TEXT NOT NULL,
+            lease_expires_at TEXT,
+            lease_token TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(alert_code, transition_version, channel)
+        )"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_alert_notification_ready
+           ON alert_notification_jobs(status, available_at, id)"""
+    )
+
+
+def _migration_add_gateway_federation(conn) -> None:
+    """Persist operator-governed gateway peers and independent replay protection."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS federation_peers (
+            gateway_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','active','revoked')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            activated_at TEXT,
+            revoked_at TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS federation_nonces (
+            gateway_id TEXT NOT NULL REFERENCES federation_peers(gateway_id) ON DELETE CASCADE,
+            nonce TEXT NOT NULL,
+            request_timestamp BIGINT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(gateway_id, nonce)
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_federation_peers_status ON federation_peers(status, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_federation_nonces_timestamp ON federation_nonces(request_timestamp)"
+    )
+
+
+def _migration_add_federation_inbox(conn) -> None:
+    """Persist authenticated inter-gateway messages with durable deduplication."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS federation_inbox (
+            id TEXT PRIMARY KEY,
+            source_gateway_id TEXT NOT NULL REFERENCES federation_peers(gateway_id),
+            message_id TEXT NOT NULL,
+            partner_id TEXT NOT NULL,
+            message_type TEXT NOT NULL,
+            message_timestamp TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            UNIQUE(source_gateway_id, message_id)
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_federation_inbox_received ON federation_inbox(received_at)"
+    )
+
+
+def _migration_add_governed_service_routes(conn) -> None:
+    """Add operator-governed logical-service route bindings."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS iilp_service_routes (
+            service_id TEXT PRIMARY KEY REFERENCES iilp_services(service_id) ON DELETE CASCADE,
+            target_gateway_id TEXT REFERENCES federation_peers(gateway_id),
+            destination_key TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','active','suspended')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            activated_at TEXT,
+            activated_by TEXT
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_iilp_service_routes_status ON iilp_service_routes(status, target_gateway_id)"
+    )
+
+
+def _migration_add_message_route_metadata(conn) -> None:
+    """Persist the logical route selected when an authenticated message is accepted."""
+    if IS_POSTGRES:
+        message_columns = {row["column_name"] for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='messages'"
+        ).fetchall()}
+        inbox_columns = {row["column_name"] for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='federation_inbox'"
+        ).fetchall()}
+    else:
+        message_columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        inbox_columns = {row["name"] for row in conn.execute("PRAGMA table_info(federation_inbox)").fetchall()}
+    if "logical_address" not in message_columns:
+        conn.execute("ALTER TABLE messages ADD COLUMN logical_address TEXT")
+    if "route_kind" not in message_columns:
+        conn.execute("ALTER TABLE messages ADD COLUMN route_kind TEXT NOT NULL DEFAULT 'local' CHECK(route_kind IN ('local','federated'))")
+    if "logical_address" not in inbox_columns:
+        conn.execute("ALTER TABLE federation_inbox ADD COLUMN logical_address TEXT")
+
+
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
 MIGRATIONS = (
     (2, "delivery_job_explicit_lease", _migration_add_delivery_job_lease),
     (3, "delivery_job_claim_fencing", _migration_add_delivery_job_fencing),
+    (4, "worker_heartbeat_registry", _migration_add_worker_heartbeats),
+    (5, "partner_destination_authorization", _migration_add_partner_destination_policies),
+    (6, "alert_notification_outbox", _migration_add_alert_notification_outbox),
+    (7, "governed_iilp_service_registry", _migration_add_service_registry),
+    (8, "governed_gateway_federation", _migration_add_gateway_federation),
+    (9, "durable_federation_message_inbox", _migration_add_federation_inbox),
+    (10, "governed_logical_service_routes", _migration_add_governed_service_routes),
+    (11, "message_logical_route_metadata", _migration_add_message_route_metadata),
 )
 
 
@@ -188,6 +381,13 @@ def apply_migrations(conn, migrations=None) -> int:
 
     row = conn.execute("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").fetchone()
     current = int(row["version"])
+    applied_versions = {
+        int(item["version"])
+        for item in conn.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+    for version in versions:
+        if version <= current and version not in applied_versions:
+            raise RuntimeError(f"Missing migration {version}; refusing to continue")
     if migrations and current > migrations[-1][0]:
         raise RuntimeError(
             f"Database schema version {current} is newer than this gateway supports"
