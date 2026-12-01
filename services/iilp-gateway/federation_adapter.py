@@ -27,12 +27,12 @@ class FederationDeliveryError(RuntimeError):
 
 
 class _PinnedMTLSConnection(http.client.HTTPSConnection):
-    def __init__(self, host: str, address: str, timeout: float, context: ssl.SSLContext):
-        super().__init__(host, port=443, timeout=timeout, context=context)
+    def __init__(self, host: str, address: str, timeout: float, context: ssl.SSLContext, port: int = 443):
+        super().__init__(host, port=port, timeout=timeout, context=context)
         self.address = address
 
     def connect(self):
-        raw = socket.create_connection((self.address, 443), self.timeout)
+        raw = socket.create_connection((self.address, self.port), self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
         except Exception:

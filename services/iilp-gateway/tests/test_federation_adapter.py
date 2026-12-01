@@ -69,3 +69,76 @@ def test_federation_adapter_rejects_mismatched_ack(monkeypatch, tmp_path):
            "timestamp": "2026-12-01T10:00:00+00:00", "payload": {}}
     with pytest.raises(adapter.FederationDeliveryError, match="does not match"):
         adapter.send_delivery(job)
+
+
+
+def test_real_mutual_tls_transport_requires_and_presents_client_certificate(tmp_path):
+    """Exercise a real TLS socket handshake with server-side client-cert enforcement."""
+    import http.server
+    import ssl
+    import subprocess
+    import threading
+
+    ca_key, ca_cert = tmp_path / "ca.key", tmp_path / "ca.pem"
+    server_key, server_csr, server_cert = tmp_path / "server.key", tmp_path / "server.csr", tmp_path / "server.pem"
+    client_key, client_csr, client_cert = tmp_path / "client.key", tmp_path / "client.csr", tmp_path / "client.pem"
+
+    def openssl(*args):
+        subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True, text=True)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key,
+            "-out", ca_cert, "-days", "1", "-subj", "/CN=IILP-Test-CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    for key, csr, cert, common_name, extension in (
+        (server_key, server_csr, server_cert, "localhost", "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment"),
+        (client_key, client_csr, client_cert, "gateway-west-01", "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyEncipherment"),
+    ):
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                "-out", csr, "-subj", f"/CN={common_name}")
+        ext = tmp_path / f"{common_name}.ext"
+        ext.write_text(extension + "\n")
+        openssl("x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key,
+                "-CAcreateserial", "-out", cert, "-days", "1", "-extfile", ext)
+
+    observed = {}
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            observed["path"] = self.path
+            observed["body"] = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            observed["client_cert"] = self.connection.getpeercert()
+            response = b'{"messageId":"fed-message-0001","status":"accepted"}'
+            self.send_response(202)
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(server_cert, server_key)
+    server_context.load_verify_locations(cafile=str(ca_cert))
+    server_context.verify_mode = ssl.CERT_REQUIRED
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client_context = ssl.create_default_context(cafile=str(ca_cert))
+    client_context.load_cert_chain(certfile=str(client_cert), keyfile=str(client_key))
+    connection = adapter._PinnedMTLSConnection(
+        "localhost", "127.0.0.1", 5, client_context, port=server.server_address[1]
+    )
+    try:
+        connection.request("POST", "/api/iilp/v1/federation/messages", body=b'{"messageId":"fed-message-0001"}',
+                           headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        assert response.status == 202
+        assert json.loads(response.read()) == {"messageId": "fed-message-0001", "status": "accepted"}
+        assert observed["path"] == "/api/iilp/v1/federation/messages"
+        assert observed["client_cert"]["subject"][0][0][1] == "gateway-west-01"
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
