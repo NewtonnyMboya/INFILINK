@@ -4,7 +4,23 @@
 
 Deploy the same Compose project on two independently administered hosts (for example, `gateway-west-01` and `gateway-east-01`). Give each deployment its own PostgreSQL database, database role, `IILP_GATEWAY_ID`, admin secret, token pepper, runtime env file, TLS directory, server certificate and client certificate/key. Do not share a writable database volume or runtime secret file between gateways. Configure PostgreSQL with TLS verification and restrict each database role to its own database.
 
-The Compose file runs one gateway API, one delivery worker and one alert dispatcher against the database URL supplied by that deployment's protected environment. Put common non-federation settings in `IILP_RUNTIME_ENV_FILE`; put peer tokens and endpoint maps in the worker-only `IILP_FEDERATION_RUNTIME_ENV_FILE`. Only the delivery worker receives the outbound federation private key and peer-token environment. Use distinct Compose project names and distinct protected env files. A dedicated federation-only DNS name and reverse-proxy virtual host terminate inbound mTLS; keep the ordinary partner/API hostname separate so partner traffic is not forced to present gateway client certificates.
+The Compose file runs one gateway API, one delivery worker and one alert dispatcher against the database URL supplied by that deployment's protected runtime environment file. Put common settings, including `IILP_DATABASE_URL`, `IILP_GATEWAY_ID`, `IILP_ADMIN_KEY` and `IILP_TOKEN_PEPPER`, in `IILP_RUNTIME_ENV_FILE`; put peer tokens, endpoint maps and the federation TLS directory in the worker-only `IILP_FEDERATION_RUNTIME_ENV_FILE`. Compose interpolation is separate from container `env_file` loading: copy `deploy/compose.env.example` to the deployment's Compose `.env` and use it only for non-secret file paths and bind address. Do not duplicate database URLs, gateway IDs or secrets into Compose `.env`. Only the delivery worker receives the outbound federation private key and peer-token environment. Use distinct Compose project names and distinct protected env files. A dedicated federation-only DNS name and reverse-proxy virtual host terminate inbound mTLS; keep the ordinary partner/API hostname separate so partner traffic is not forced to present gateway client certificates.
+
+## Two-gateway deployment preflight
+
+On an operator workstation with OpenSSL and Python 3.10+, run `deploy/preflight-federation-pair.py` with the west/east protected runtime env files, worker-only env files, TLS directories, and each receiver's server certificate/key. The preflight fails closed unless the gateway IDs and PostgreSQL host/port/database tuples are distinct, peer endpoint maps are reciprocal, HTTPS DNS names are distinct, secrets are non-placeholder and sufficiently long, client/server chains and EKUs validate for at least 30 days, server SANs match the peer DNS names, certificate/private-key pairs match, and private-key permissions are restricted. It prints no secret values. This check does not test network reachability or remote peer activation.
+
+Example (paths are deployment-specific):
+
+```sh
+python3 deploy/preflight-federation-pair.py \
+  --west-runtime /secure/west/gateway.env --west-worker /secure/west/federation-worker.env \
+  --west-tls /secure/west/federation-tls --west-server-cert /secure/west/server.crt --west-server-key /secure/west/server.key \
+  --east-runtime /secure/east/gateway.env --east-worker /secure/east/federation-worker.env \
+  --east-tls /secure/east/federation-tls --east-server-cert /secure/east/server.crt --east-server-key /secure/east/server.key
+```
+
+After preflight, validate Compose interpolation on each host with `docker compose -f compose.production.yaml config --quiet`, then deploy under a unique project name using `docker compose -p infilink-west -f compose.production.yaml up -d --build` (use a different project name on the east host). Confirm `docker compose ps`, `/ready`, worker heartbeat freshness, dispatcher process health and reverse-proxy mTLS before enabling routes.
 
 ## Peer enrollment sequence
 
