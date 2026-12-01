@@ -83,15 +83,24 @@ def main() -> int:
             raise ValueError(f"{side}: IILP_DATABASE_URL must be a PostgreSQL URL with host and database")
         if parse_qs(db.query).get("sslmode", [""])[0] != "verify-full":
             raise ValueError(f"{side}: PostgreSQL URL must set sslmode=verify-full")
-        require_real(f"{side} database URL", runtime["IILP_DATABASE_URL"])
-        require_real(f"{side} admin key", runtime.get("IILP_ADMIN_KEY", ""))
-        require_real(f"{side} token pepper", runtime.get("IILP_TOKEN_PEPPER", ""))
-        if len(runtime["IILP_ADMIN_KEY"]) < 32 or len(runtime["IILP_TOKEN_PEPPER"]) < 32:
+        require_real(f"{side} database URL", runtime.get("IILP_DATABASE_URL", ""))
+        admin_key = runtime.get("IILP_ADMIN_KEY", "")
+        token_pepper = runtime.get("IILP_TOKEN_PEPPER", "")
+        require_real(f"{side} admin key", admin_key)
+        require_real(f"{side} token pepper", token_pepper)
+        if len(admin_key) < 32 or len(token_pepper) < 32:
             raise ValueError(f"{side}: admin key and token pepper must each be at least 32 characters")
-        endpoints = json.loads(worker.get("IILP_FEDERATION_ENDPOINTS", "{}"))
-        tokens = json.loads(worker.get("IILP_FEDERATION_PEER_TOKENS", "{}"))
+        try:
+            endpoints = json.loads(worker.get("IILP_FEDERATION_ENDPOINTS", "{}"))
+            tokens = json.loads(worker.get("IILP_FEDERATION_PEER_TOKENS", "{}"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{side}: federation endpoint/token maps must contain valid JSON objects") from exc
+        if not isinstance(endpoints, dict) or not isinstance(tokens, dict):
+            raise ValueError(f"{side}: federation endpoint/token maps must be JSON objects")
         if len(endpoints) != 1 or len(tokens) != 1:
             raise ValueError(f"{side}: configure exactly one opposite peer endpoint and token for pair bootstrap")
+        if set(endpoints) != set(tokens):
+            raise ValueError(f"{side}: peer endpoint and token maps must contain the same gateway ID")
         tls = getattr(args, f"{side}_tls")
         # The local client certificate is authenticated by the *remote* gateway.
         # Validate it against the receiver's trust bundle, not our own bundle.
@@ -117,7 +126,10 @@ def main() -> int:
     cert_check(east["tls"] / "ca.pem", args.west_server_cert, args.west_server_key, "sslserver", east["peer_host"])
     cert_check(west["tls"] / "ca.pem", args.east_server_cert, args.east_server_key, "sslserver", west["peer_host"])
     for side in ("west", "east"):
-        require_real(f"{side} peer token", next(iter(configs[side]["tokens"].values())))
+        peer_token = next(iter(configs[side]["tokens"].values()))
+        require_real(f"{side} peer token", peer_token if isinstance(peer_token, str) else "")
+        if len(peer_token) < 32:
+            raise ValueError(f"{side}: receiver-issued peer token must be at least 32 characters")
     print("PASS: unique gateway IDs; distinct PostgreSQL databases with sslmode=verify-full; reciprocal HTTPS peers; valid 30-day client/server certificate chains, EKUs, SANs and key matches; protected private-key permissions; non-placeholder secrets.")
     print("NOTE: this is a preflight only. It does not deploy containers, prove external reachability, or verify that the peer token was activated by the remote operator.")
     return 0
@@ -125,6 +137,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         raise SystemExit(1)

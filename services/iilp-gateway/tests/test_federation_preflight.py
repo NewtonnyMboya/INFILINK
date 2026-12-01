@@ -97,3 +97,40 @@ def test_preflight_rejects_client_certificate_not_trusted_by_receiver(tmp_path):
     result = _run(values)
     assert result.returncode == 1
     assert "FAIL:" in result.stderr
+
+
+def test_preflight_rejects_missing_required_admin_key_without_traceback(tmp_path):
+    values = _fixture(tmp_path)
+    values["west"]["runtime"].write_text(values["west"]["runtime"].read_text().replace("IILP_ADMIN_KEY=" + "A" * 48 + "\n", ""))
+    result = _run(values)
+    assert result.returncode == 1
+    assert "FAIL: west admin key" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_preflight_rejects_malformed_peer_map_as_operator_error(tmp_path):
+    values = _fixture(tmp_path)
+    worker = values["east"]["worker"]
+    worker.write_text(worker.read_text().replace('"gateway-west":', 'gateway-west:'))
+    result = _run(values)
+    assert result.returncode == 1
+    assert "federation endpoint/token maps must contain valid JSON objects" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_preflight_rejects_endpoint_token_peer_mismatch(tmp_path):
+    values = _fixture(tmp_path)
+    worker = values["west"]["worker"]
+    worker.write_text(worker.read_text().replace('IILP_FEDERATION_PEER_TOKENS={"gateway-east"', 'IILP_FEDERATION_PEER_TOKENS={"other-peer"'))
+    result = _run(values)
+    assert result.returncode == 1
+    assert "endpoint and token maps must contain the same gateway ID" in result.stderr
+
+
+def test_preflight_rejects_short_peer_token(tmp_path):
+    values = _fixture(tmp_path)
+    worker = values["east"]["worker"]
+    worker.write_text(worker.read_text().replace("T" * 48, "short"))
+    result = _run(values)
+    assert result.returncode == 1
+    assert "peer token must be at least 32 characters" in result.stderr
