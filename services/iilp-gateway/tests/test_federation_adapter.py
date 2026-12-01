@@ -142,3 +142,128 @@ def test_real_mutual_tls_transport_requires_and_presents_client_certificate(tmp_
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_two_gateway_signed_delivery_over_mutual_tls_persists_once(tmp_path, monkeypatch):
+    """Run a sender transport against an independently initialized receiver DB/API."""
+    import hashlib
+    import hmac
+    import http.server
+    import ssl
+    import subprocess
+    import threading
+    import time
+    import secrets
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+    import app as gateway
+    import database
+
+    receiver_db = tmp_path / "gateway-east.sqlite3"
+    monkeypatch.setattr(database, "IS_POSTGRES", False)
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    monkeypatch.setattr(gateway, "DATABASE_IS_POSTGRES", False)
+    monkeypatch.setattr(gateway, "DB_PATH", str(receiver_db))
+    monkeypatch.setattr(gateway, "GATEWAY_ID", "gateway-east-01")
+    monkeypatch.setattr(gateway, "ADMIN_KEY", "A" * 48)
+    monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
+    gateway.init_db()
+    receiver = TestClient(gateway.app)
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    registered = receiver.post("/api/iilp/v1/federation/peers", headers=admin,
+                               json={"gateway_id": "gateway-west-01", "display_name": "West Gateway"})
+    assert registered.status_code == 201, registered.text
+    peer_token = registered.json()["api_token"]
+    activated = receiver.post("/api/iilp/v1/federation/peers/gateway-west-01/activate", headers=admin)
+    assert activated.status_code == 200
+
+    ca_key, ca_cert = tmp_path / "ca.key", tmp_path / "ca.pem"
+    server_key, server_csr, server_cert = tmp_path / "server.key", tmp_path / "server.csr", tmp_path / "server.pem"
+    client_key, client_csr, client_cert = tmp_path / "client.key", tmp_path / "client.csr", tmp_path / "client.pem"
+    def openssl(*args):
+        subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True, text=True)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key,
+            "-out", ca_cert, "-days", "1", "-subj", "/CN=IILP-Integration-CA",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    for key, csr, cert, cn, ext_text in (
+        (server_key, server_csr, server_cert, "localhost", "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment"),
+        (client_key, client_csr, client_cert, "gateway-west-01", "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyEncipherment"),
+    ):
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                "-out", csr, "-subj", f"/CN={cn}")
+        ext = tmp_path / f"{cn}.ext"
+        ext.write_text(ext_text + "\n")
+        openssl("x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key,
+                "-CAcreateserial", "-out", cert, "-days", "1", "-extfile", ext)
+
+    received = []
+    class ReceiverHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            result = receiver.post(self.path, content=raw, headers={
+                key: self.headers[key] for key in ("Authorization", "X-IILP-Timestamp", "X-IILP-Nonce", "X-IILP-Signature", "Content-Type")
+            })
+            received.append(result)
+            response = result.content
+            self.send_response(result.status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ReceiverHandler)
+    server.daemon_threads = True
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(server_cert, server_key)
+    server_context.load_verify_locations(cafile=str(ca_cert))
+    server_context.verify_mode = ssl.CERT_REQUIRED
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    body_obj = {"source_gateway_id": "gateway-west-01", "partner_id": "partner-west",
+                "messageId": "fed-e2e-0001", "messageType": "invoice.created",
+                "timestamp": datetime.now(timezone.utc).isoformat(), "payload": {"invoice": "INV-E2E-1"}}
+    body = json.dumps(body_obj, separators=(",", ":"), sort_keys=True).encode()
+    client_context = ssl.create_default_context(cafile=str(ca_cert))
+    client_context.load_cert_chain(certfile=str(client_cert), keyfile=str(client_key))
+
+    def send_once():
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_urlsafe(24)
+        canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + body
+        signature = hmac.new(peer_token.encode(), canonical, hashlib.sha256).hexdigest()
+        connection = adapter._PinnedMTLSConnection("localhost", "127.0.0.1", 5, client_context,
+                                                   port=server.server_address[1])
+        try:
+            connection.request("POST", "/api/iilp/v1/federation/messages", body=body, headers={
+                "Content-Type": "application/json", "Authorization": "Bearer " + peer_token,
+                "X-IILP-Timestamp": timestamp, "X-IILP-Nonce": nonce, "X-IILP-Signature": signature,
+            })
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    try:
+        first_status, first_ack = send_once()
+        second_status, second_ack = send_once()
+        assert first_status == second_status == 202
+        assert first_ack["messageId"] == second_ack["messageId"] == "fed-e2e-0001"
+        assert first_ack["duplicate"] is False
+        assert second_ack["duplicate"] is True
+        assert all(item.status_code == 202 for item in received)
+        stored = receiver.get("/api/iilp/v1/federation/messages", headers=admin)
+        assert len(stored.json()["messages"]) == 1
+        assert stored.json()["messages"][0]["payload"] == {"invoice": "INV-E2E-1"}
+        with gateway.connect_db() as conn:
+            nonce_count = conn.execute("SELECT COUNT(*) AS n FROM federation_nonces WHERE gateway_id=?",
+                                       ("gateway-west-01",)).fetchone()["n"]
+        assert nonce_count == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        receiver.close()
