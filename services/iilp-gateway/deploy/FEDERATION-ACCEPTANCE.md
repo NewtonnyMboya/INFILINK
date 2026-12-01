@@ -48,7 +48,17 @@ Once two independently hosted gateways are deployed, peers are mutually enrolled
 
 The runner performs one authenticated message and one same-ID retry in each direction, requiring accepted and duplicate acknowledgements. It uses the production federation adapter and never prints tokens. Keep env files mode 0600. A pass is evidence of a real endpoint exchange only when the files point to independently hosted staging gateways; a local or mocked invocation is not deployment evidence.
 
-## 4. Evidence boundary and promotion gate
+## 4. Certificate CA overlap and retirement
+
+Run the real TLS-handshake rotation test:
+
+```sh
+.venv/bin/python -m pytest -q tests/test_federation_adapter.py::test_mtls_certificate_rotation_accepts_old_and_new_client_cas_during_overlap
+```
+
+The test creates independent old and replacement CAs and client certificates. It first proves both client identities are accepted while the receiver trusts the overlap bundle. It then restarts the receiver with a trust context containing only the replacement CA, proves the old client certificate fails during the mTLS handshake, and proves the replacement client certificate still succeeds. This is a local TLS acceptance test; production proxy reload behavior and certificate issuance still require staging rehearsal.
+
+## 5. Evidence boundary and promotion gate
 
 A passing local run demonstrates process isolation, TLS client-certificate enforcement, application peer authentication, durable database behavior, retry, and inbox idempotency within the test environment. It does **not** establish independent physical hosts, public DNS, production CA issuance, externally managed secrets, production database isolation, container supervision, monitoring delivery, backup recovery, or operational readiness.
 

@@ -53,7 +53,8 @@ The runner does not provision peers, transfer tokens, install certificates, or v
 1. Add the replacement CA to the receiver trust bundle before issuing replacement leaf certificates, if the CA changes.
 2. Issue and deploy replacement server/client certificates; validate SAN, EKU, expiry and key match before reload.
 3. Reload Nginx and restart/recreate the gateway/worker containers to load new client material. Verify a successful canary in both directions.
-4. Remove the old CA only after all peers have rotated and verification succeeds. Revoke peer HMAC credentials independently when a gateway is decommissioned or compromised. Certificate rotation does not rotate application peer tokens.
+4. Remove the old CA only after all peers have rotated and verification succeeds. Restart/reload the receiving TLS terminator with a bundle containing only the replacement CA, then prove an old client certificate fails the mTLS handshake while the replacement certificate still succeeds. Revoke peer HMAC credentials independently when a gateway is decommissioned or compromised. Certificate rotation does not rotate application peer tokens.
+5. Record the old/new certificate fingerprints, trust-bundle version, reload time, and both positive and negative handshake results. Keep a rollback bundle protected and time-bounded; do not restore the retired CA without an incident/change approval.
 
 ## Revocation and failure handling
 

@@ -275,7 +275,8 @@ def test_two_gateway_signed_delivery_over_mutual_tls_persists_once(tmp_path, mon
 
 
 def test_mtls_certificate_rotation_accepts_old_and_new_client_cas_during_overlap(tmp_path):
-    """A dual-CA trust bundle permits staged client-certificate rotation."""
+    """A dual-CA trust bundle permits staged rotation, then rejects the retired CA."""
+    import http.client
     import http.server
     import ssl
     import subprocess
@@ -354,6 +355,51 @@ def test_mtls_certificate_rotation_accepts_old_and_new_client_cas_during_overlap
         assert len(observed) == 2
         assert observed[0][0][0][1] == "IILP-old-CA"
         assert observed[1][0][0][1] == "IILP-new-CA"
+
+        # Retirement phase: restart the receiver with a trust context containing
+        # only the replacement CA, matching a reverse-proxy trust-bundle reload.
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        retired_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        retired_context.load_cert_chain(server_cert, server_key)
+        retired_context.load_verify_locations(cafile=str(cas[1][1]))
+        retired_context.verify_mode = ssl.CERT_REQUIRED
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", server.server_address[1]), Handler)
+        server.daemon_threads = True
+        server.socket = retired_context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        old_cert, old_key = client_material[0]
+        old_client_context = ssl.create_default_context(cafile=str(cas[0][1]))
+        old_client_context.load_cert_chain(certfile=str(old_cert), keyfile=str(old_key))
+        old_connection = adapter._PinnedMTLSConnection(
+            "localhost", "127.0.0.1", 5, old_client_context, port=server.server_address[1]
+        )
+        try:
+            with pytest.raises((ssl.SSLError, OSError, http.client.HTTPException)):
+                old_connection.request("GET", "/after-old-ca-retirement")
+                old_response = old_connection.getresponse()
+                old_response.read()
+        finally:
+            old_connection.close()
+
+        new_cert, new_key = client_material[1]
+        new_client_context = ssl.create_default_context(cafile=str(cas[0][1]))
+        new_client_context.load_cert_chain(certfile=str(new_cert), keyfile=str(new_key))
+        new_connection = adapter._PinnedMTLSConnection(
+            "localhost", "127.0.0.1", 5, new_client_context, port=server.server_address[1]
+        )
+        try:
+            new_connection.request("GET", "/after-old-ca-retirement")
+            new_response = new_connection.getresponse()
+            assert new_response.status == 200
+            assert new_response.read() == b"ok"
+        finally:
+            new_connection.close()
+        assert len(observed) == 3
+        assert observed[-1][0][0][1] == "IILP-new-CA"
     finally:
         server.shutdown()
         server.server_close()
