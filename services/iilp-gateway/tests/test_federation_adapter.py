@@ -272,3 +272,89 @@ def test_two_gateway_signed_delivery_over_mutual_tls_persists_once(tmp_path, mon
         server.server_close()
         thread.join(timeout=2)
         receiver.close()
+
+
+def test_mtls_certificate_rotation_accepts_old_and_new_client_cas_during_overlap(tmp_path):
+    """A dual-CA trust bundle permits staged client-certificate rotation."""
+    import http.server
+    import ssl
+    import subprocess
+    import threading
+
+    def openssl(*args):
+        subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True, text=True)
+
+    cas = []
+    for label in ("old", "new"):
+        key, cert = tmp_path / f"{label}-ca.key", tmp_path / f"{label}-ca.pem"
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                "-out", cert, "-days", "2", "-subj", f"/CN=IILP-{label}-CA",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        cas.append((key, cert))
+
+    server_key, server_csr, server_cert = (tmp_path / name for name in ("server.key", "server.csr", "server.pem"))
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", server_key,
+            "-out", server_csr, "-subj", "/CN=localhost")
+    server_ext = tmp_path / "server.ext"
+    server_ext.write_text("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n")
+    openssl("x509", "-req", "-in", server_csr, "-CA", cas[0][1], "-CAkey", cas[0][0],
+            "-CAcreateserial", "-out", server_cert, "-days", "2", "-extfile", server_ext)
+
+    client_material = []
+    for label, (ca_key, ca_cert) in zip(("old", "new"), cas):
+        key, csr, cert = (tmp_path / f"{label}-client.{suffix}" for suffix in ("key", "csr", "pem"))
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                "-out", csr, "-subj", "/CN=gateway-west-01")
+        ext = tmp_path / f"{label}-client.ext"
+        ext.write_text("extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n")
+        openssl("x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key,
+                "-CAcreateserial", "-out", cert, "-days", "2", "-extfile", ext)
+        client_material.append((cert, key))
+
+    trust_bundle = tmp_path / "overlap-ca-bundle.pem"
+    trust_bundle.write_bytes(cas[0][1].read_bytes() + cas[1][1].read_bytes())
+    observed = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            observed.append(self.connection.getpeercert()["issuer"])
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(server_cert, server_key)
+    server_context.load_verify_locations(cafile=str(trust_bundle))
+    server_context.verify_mode = ssl.CERT_REQUIRED
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        for cert, key in client_material:
+            context = ssl.create_default_context(cafile=str(cas[0][1]))
+            context.load_cert_chain(certfile=str(cert), keyfile=str(key))
+            connection = adapter._PinnedMTLSConnection(
+                "localhost", "127.0.0.1", 5, context, port=server.server_address[1]
+            )
+            try:
+                connection.request("GET", "/rotation-check")
+                response = connection.getresponse()
+                assert response.status == 200
+                assert response.read() == b"ok"
+            finally:
+                connection.close()
+        assert len(observed) == 2
+        assert observed[0][0][0][1] == "IILP-old-CA"
+        assert observed[1][0][0][1] == "IILP-new-CA"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

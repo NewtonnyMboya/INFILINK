@@ -1486,3 +1486,45 @@ def test_federation_inbox_migration_is_version_nine(tmp_path, monkeypatch):
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(federation_inbox)").fetchall()}
     assert migration["name"] == "durable_federation_message_inbox"
     assert {"source_gateway_id", "message_id", "partner_id", "payload_json", "received_at"} <= columns
+
+
+def test_revoked_federation_peer_cannot_deliver_or_write_inbox(tmp_path, monkeypatch):
+    """Peer revocation blocks subsequent signed message delivery before inbox writes."""
+    client = setup_client(tmp_path, monkeypatch)
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    registration = client.post(
+        "/api/iilp/v1/federation/peers", headers=admin,
+        json={"gateway_id": "gateway-revocation-01", "display_name": "Revocation Test Gateway"},
+    )
+    assert registration.status_code == 201, registration.text
+    token = registration.json()["api_token"]
+    assert client.post(
+        "/api/iilp/v1/federation/peers/gateway-revocation-01/activate", headers=admin,
+    ).status_code == 200
+
+    message = {
+        "source_gateway_id": "gateway-revocation-01",
+        "partner_id": "partner-revocation",
+        "messageId": "revoke-test-0001",
+        "messageType": "invoice.created",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": {"invoice": "INV-REVOKE-1"},
+    }
+    accepted = signed_federated_message(client, token, "gateway-revocation-01", message)
+    assert accepted.status_code == 202, accepted.text
+    assert accepted.json()["duplicate"] is False
+
+    revoked = client.post(
+        "/api/iilp/v1/federation/peers/gateway-revocation-01/revoke", headers=admin,
+    )
+    assert revoked.status_code == 200
+    assert revoked.json()["status"] == "revoked"
+
+    rejected = signed_federated_message(client, token, "gateway-revocation-01", {
+        **message, "messageId": "revoke-test-0002", "payload": {"invoice": "INV-REVOKE-2"},
+    })
+    assert rejected.status_code == 401
+
+    inbox = client.get("/api/iilp/v1/federation/messages", headers=admin)
+    assert inbox.status_code == 200
+    assert [item["message_id"] for item in inbox.json()["messages"]] == ["revoke-test-0001"]
