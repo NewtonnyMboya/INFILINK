@@ -10,6 +10,7 @@ services:
       - ${IILP_RUNTIME_ENV_FILE:-/etc/infilink/iilp-gateway.env}
     environment:
       IILP_DATABASE_URL: ${IILP_DATABASE_URL:?Set IILP_DATABASE_URL in the protected deployment env file}
+      IILP_GATEWAY_ID: ${IILP_GATEWAY_ID:?Set a unique IILP_GATEWAY_ID per gateway}
     command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
     ports:
       - "${IILP_GATEWAY_BIND:-127.0.0.1}:8080:8080"
@@ -48,14 +49,23 @@ services:
       dockerfile: Dockerfile
     env_file:
       - ${IILP_RUNTIME_ENV_FILE:-/etc/infilink/iilp-gateway.env}
+      - ${IILP_FEDERATION_RUNTIME_ENV_FILE:?Set worker-only federation runtime env file}
     environment:
       IILP_DATABASE_URL: ${IILP_DATABASE_URL:?Set IILP_DATABASE_URL in the protected deployment env file}
+      IILP_GATEWAY_ID: ${IILP_GATEWAY_ID:?Set a unique IILP_GATEWAY_ID per gateway}
+      IILP_FEDERATION_ENDPOINTS: ${IILP_FEDERATION_ENDPOINTS}
+      IILP_FEDERATION_PEER_TOKENS: ${IILP_FEDERATION_PEER_TOKENS}
+      IILP_FEDERATION_CA_FILE: /run/iilp-federation/ca.pem
+      IILP_FEDERATION_CLIENT_CERT_FILE: /run/iilp-federation/client.pem
+      IILP_FEDERATION_CLIENT_KEY_FILE: /run/iilp-federation/client.key
       IILP_WORKER_ID: iilp-delivery-worker-1
       IILP_DELIVERY_ADAPTER: https_adapter:send_delivery
     command: ["python", "delivery_worker.py"]
     depends_on:
       gateway:
         condition: service_healthy
+    volumes:
+      - ${IILP_FEDERATION_TLS_DIR:?Set protected federation TLS directory}:/run/iilp-federation:ro
     user: "10001:10001"
     read_only: true
     tmpfs:
