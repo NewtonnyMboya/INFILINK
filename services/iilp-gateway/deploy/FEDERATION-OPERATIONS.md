@@ -22,6 +22,23 @@ python3 deploy/preflight-federation-pair.py \
 
 After preflight, validate Compose interpolation on each host with `docker compose -f compose.production.yaml config --quiet`, then deploy under a unique project name using `docker compose -p infilink-west -f compose.production.yaml up -d --build` (use a different project name on the east host). Confirm `docker compose ps`, `/ready`, worker heartbeat freshness, dispatcher process health and reverse-proxy mTLS before enabling routes.
 
+## Bidirectional staging canary
+
+After both peers are registered and activated, create one protected worker environment file per gateway. Each file must contain that gateway's `IILP_GATEWAY_ID`, one-entry `IILP_FEDERATION_ENDPOINTS` and `IILP_FEDERATION_PEER_TOKENS` JSON maps for the opposite gateway, plus `IILP_FEDERATION_CA_FILE`, `IILP_FEDERATION_CLIENT_CERT_FILE` and `IILP_FEDERATION_CLIENT_KEY_FILE`. Use the actual receiver-issued token and receiver CA bundle. Keep each file owner-only (`chmod 600`) and never commit it.
+
+Run from `services/iilp-gateway` on an operator workstation with network access to both staging federation endpoints:
+
+```sh
+.venv/bin/python deploy/run-federation-canary.py \
+  --west-env /path/to/west/federation-worker.env \
+  --east-env /path/to/east/federation-worker.env \
+  --confirm-staging
+```
+
+The runner refuses to proceed without explicit staging confirmation. It sends one unique `iilp.canary` message west-to-east and one east-to-west using the production adapter (HTTPS origin validation, public DNS pinning, mTLS client identity, HMAC signature and acknowledgement checks). It then resends each identical message ID with a fresh request nonce and requires a duplicate acknowledgement. Output includes direction and message IDs only; credentials and private-key contents are not printed. Confirm corresponding inbox rows and sender outbox states independently before promotion.
+
+The runner does not provision peers, transfer tokens, install certificates, or verify downstream business processing. A successful result proves live network-level canary acceptance only for the configured endpoints and time of execution.
+
 ## Peer enrollment sequence
 
 1. Provision each gateway's certificate identity and issue its server certificate with `serverAuth` EKU and client certificate with `clientAuth` EKU. The `ca.pem` mounted at a gateway is its **inbound trust bundle**: west's bundle must trust the CA that issued east's leaves, and east's bundle must trust the CA that issued west's leaves. With independent roots, these bundles are intentionally reciprocal and different. Protect private keys with owner-only permissions; mount the outbound client key and inbound trust bundle read-only into the delivery-worker container.
@@ -52,6 +69,7 @@ After preflight, validate Compose interpolation on each host with `docker compos
 - [ ] Inbound mTLS enforced at both reverse proxies
 - [ ] Outbound client certificates and CA bundles mounted read-only
 - [ ] Peer fingerprints verified out of band and peers activated by operators
-- [ ] Bidirectional canary, retry-after-lost-ack, duplicate and revocation tests
+- [ ] Bidirectional canary runner passes in both directions with duplicate retry acknowledgement
+- [ ] Retry-after-lost-ack, duplicate and peer revocation tests pass
 - [ ] Certificate renewal and old-CA removal rehearsed
 - [ ] Backups, restore tests, monitoring and incident contacts established

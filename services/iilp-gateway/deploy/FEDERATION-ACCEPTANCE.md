@@ -34,7 +34,21 @@ For a full suite with both federation integration paths enabled:
 
 Set both environment variables in the same shell before running the full suite. If the peer URL is omitted, the separate-PostgreSQL recovery test is intentionally skipped; record that as an incomplete acceptance run, not a pass.
 
-## 3. Evidence boundary and promotion gate
+
+## 3. Live staging bidirectional canary
+
+Once two independently hosted gateways are deployed, peers are mutually enrolled, and protected worker env files are available to the operator workstation, run:
+
+```sh
+.venv/bin/python deploy/run-federation-canary.py \
+  --west-env /path/to/west/federation-worker.env \
+  --east-env /path/to/east/federation-worker.env \
+  --confirm-staging
+```
+
+The runner performs one authenticated message and one same-ID retry in each direction, requiring accepted and duplicate acknowledgements. It uses the production federation adapter and never prints tokens. Keep env files mode 0600. A pass is evidence of a real endpoint exchange only when the files point to independently hosted staging gateways; a local or mocked invocation is not deployment evidence.
+
+## 4. Evidence boundary and promotion gate
 
 A passing local run demonstrates process isolation, TLS client-certificate enforcement, application peer authentication, durable database behavior, retry, and inbox idempotency within the test environment. It does **not** establish independent physical hosts, public DNS, production CA issuance, externally managed secrets, production database isolation, container supervision, monitoring delivery, backup recovery, or operational readiness.
 
