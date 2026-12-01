@@ -1,4 +1,4 @@
-"""PostgreSQL-to-PostgreSQL outbox retry across a stopped federation peer."""
+"""Two-gateway retry and crash-after-acceptance recovery over PostgreSQL + mTLS."""
 import json, os, socket, ssl, subprocess, sys, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +25,7 @@ def _certs(d):
         out[n+"_key"],out[n+"_cert"]=key,cert
     return out
 
-_SENDER = r'''import http.client,ssl,sys,delivery_worker,federation_adapter
+_SENDER = r'''import http.client,ssl,sys,os,delivery_worker,federation_adapter
 from urllib.parse import urlsplit
 def transport(url,body,headers,timeout,ca_file,cert_file,key_file):
  p=urlsplit(url); ctx=ssl.create_default_context(cafile=ca_file); ctx.load_cert_chain(cert_file,key_file); c=http.client.HTTPSConnection(p.hostname,p.port,timeout=timeout,context=ctx)
@@ -33,12 +33,16 @@ def transport(url,body,headers,timeout,ca_file,cert_file,key_file):
   c.request("POST","/api/iilp/v1/federation/messages",body=body,headers=headers); r=c.getresponse(); return r.status,r.read(65537)
  finally: c.close()
 federation_adapter._post_mtls=transport
-print("processed="+str(delivery_worker.process_one(federation_adapter.send_delivery)))'''
+def send(job):
+ result=federation_adapter.send_delivery(job)
+ if os.getenv("IILP_TEST_CRASH_AFTER_ACK")=="1": os._exit(86)
+ return result
+print("processed="+str(delivery_worker.process_one(send)))'''
 
 def _worker(env):
     return subprocess.run([sys.executable,"-c",_SENDER],cwd=ROOT,env=env,text=True,capture_output=True,timeout=30)
 
-def test_west_postgres_outbox_retries_when_east_postgres_gateway_recovers(tmp_path):
+def test_two_gateways_retry_and_recover_after_worker_crashes_post_acceptance(tmp_path):
     if not WEST_URL or not EAST_URL: pytest.skip("Set both IILP_TEST_POSTGRES_URL and IILP_TEST_POSTGRES_PEER_URL to separate disposable *_test databases")
     import psycopg
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -68,7 +72,7 @@ def test_west_postgres_outbox_retries_when_east_postgres_gateway_recovers(tmp_pa
         c.execute("INSERT INTO messages(partner_id,message_id,destination,message_type,timestamp,payload_json,received_at,logical_address,route_kind) VALUES (%s,%s,'gateway-east-01','invoice.created',%s,%s,%s,NULL,'federated')",(partner,mid,now,json.dumps({"invoice":"INV-RECOVERY"}),now))
         c.execute("INSERT INTO delivery_jobs(partner_id,message_id,status,attempt_count,available_at,created_at,updated_at) VALUES (%s,%s,'pending',0,%s,%s,%s)",(partner,mid,now,now,now))
     certs=_certs(tmp_path); port=_port(); endpoint=f"https://localhost:{port}"
-    west_env={**os.environ,"PGOPTIONS":f"-c search_path={west_schema}","IILP_DATABASE_URL":west_url,"IILP_DB_PATH":"unused","IILP_ADMIN_KEY":admin_key,"IILP_TOKEN_PEPPER":pepper,"IILP_GATEWAY_ID":west_id,"IILP_FEDERATION_ENDPOINTS":json.dumps({"gateway-east-01":endpoint}),"IILP_FEDERATION_PEER_TOKENS":json.dumps({"gateway-east-01":"X"*48}),"IILP_FEDERATION_CA_FILE":str(certs["ca"]),"IILP_FEDERATION_CLIENT_CERT_FILE":str(certs["client_cert"]),"IILP_FEDERATION_CLIENT_KEY_FILE":str(certs["client_key"]),"IILP_FEDERATION_TIMEOUT_SECONDS":"2"}
+    west_env={**os.environ,"PGOPTIONS":f"-c search_path={west_schema}","IILP_DATABASE_URL":west_url,"IILP_DB_PATH":"unused","IILP_ADMIN_KEY":admin_key,"IILP_TOKEN_PEPPER":pepper,"IILP_GATEWAY_ID":west_id,"IILP_FEDERATION_ENDPOINTS":json.dumps({"gateway-east-01":endpoint}),"IILP_FEDERATION_PEER_TOKENS":json.dumps({"gateway-east-01":"X"*48}),"IILP_FEDERATION_CA_FILE":str(certs["ca"]),"IILP_FEDERATION_CLIENT_CERT_FILE":str(certs["client_cert"]),"IILP_FEDERATION_CLIENT_KEY_FILE":str(certs["client_key"]),"IILP_FEDERATION_TIMEOUT_SECONDS":"2","IILP_DELIVERY_LEASE_SECONDS":"3"}
     # East is down. The real worker process must record a retry in West's PostgreSQL outbox.
     first=_worker(west_env); assert first.returncode==0,first.stderr
     with psycopg.connect(west_url) as c: row=c.execute("SELECT status,attempt_count,last_error FROM delivery_jobs WHERE partner_id=%s AND message_id=%s",(partner,mid)).fetchone()
@@ -99,6 +103,38 @@ def test_west_postgres_outbox_retries_when_east_postgres_gateway_recovers(tmp_pa
         with psycopg.connect(east_url) as c: inbox=c.execute("SELECT source_gateway_id,message_id,partner_id FROM federation_inbox WHERE message_id=%s",(mid,)).fetchall()
         assert state==("delivered",2)
         assert inbox==[(west_id,mid,partner)]
+
+        # Crash after East has durably accepted the message but before West
+        # can execute its fenced _mark_delivered transaction.
+        crash_mid="crash-"+uuid.uuid4().hex
+        crash_now=datetime.now(timezone.utc).isoformat()
+        os.environ["PGOPTIONS"] = f"-c search_path={west_schema}"
+        with psycopg.connect(west_url) as c:
+            c.execute("INSERT INTO messages(partner_id,message_id,destination,message_type,timestamp,payload_json,received_at,logical_address,route_kind) VALUES (%s,%s,'gateway-east-01','invoice.created',%s,%s,%s,NULL,'federated')",(partner,crash_mid,crash_now,json.dumps({"invoice":"INV-CRASH-RECOVERY"}),crash_now))
+            c.execute("INSERT INTO delivery_jobs(partner_id,message_id,status,attempt_count,available_at,created_at,updated_at) VALUES (%s,%s,'pending',0,%s,%s,%s)",(partner,crash_mid,crash_now,crash_now,crash_now))
+        crash_env={**west_env,"IILP_TEST_CRASH_AFTER_ACK":"1"}
+        crashed=_worker(crash_env)
+        assert crashed.returncode==86, f"expected simulated crash after remote ACK; rc={crashed.returncode}; out={crashed.stdout}; err={crashed.stderr}"
+        with psycopg.connect(west_url) as c:
+            crashed_state=c.execute("SELECT status,attempt_count,lease_expires_at FROM delivery_jobs WHERE partner_id=%s AND message_id=%s",(partner,crash_mid)).fetchone()
+        assert crashed_state[0:2]==("processing",1), crashed_state
+        os.environ["PGOPTIONS"] = f"-c search_path={east_schema}"
+        with psycopg.connect(east_url) as c:
+            accepted=c.execute("SELECT count(*) FROM federation_inbox WHERE source_gateway_id=%s AND message_id=%s",(west_id,crash_mid)).fetchone()[0]
+        assert accepted==1
+
+        # Let the abandoned lease expire, then run a fresh worker process.
+        time.sleep(3.2)
+        recovered=_worker(west_env)
+        assert recovered.returncode==0, recovered.stderr
+        os.environ["PGOPTIONS"] = f"-c search_path={west_schema}"
+        with psycopg.connect(west_url) as c:
+            recovered_state=c.execute("SELECT status,attempt_count FROM delivery_jobs WHERE partner_id=%s AND message_id=%s",(partner,crash_mid)).fetchone()
+        os.environ["PGOPTIONS"] = f"-c search_path={east_schema}"
+        with psycopg.connect(east_url) as c:
+            duplicate_count=c.execute("SELECT count(*) FROM federation_inbox WHERE source_gateway_id=%s AND message_id=%s",(west_id,crash_mid)).fetchone()[0]
+        assert recovered_state==("delivered",2), recovered_state
+        assert duplicate_count==1, duplicate_count
         os.environ["PGOPTIONS"] = f"-c search_path={west_schema}"
     finally:
         client.close(); receiver.terminate()
