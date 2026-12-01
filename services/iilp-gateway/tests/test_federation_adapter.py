@@ -149,6 +149,7 @@ def test_two_gateway_signed_delivery_over_mutual_tls_persists_once(tmp_path, mon
     import hashlib
     import hmac
     import http.server
+    import http.client
     import ssl
     import subprocess
     import threading
@@ -204,6 +205,10 @@ def test_two_gateway_signed_delivery_over_mutual_tls_persists_once(tmp_path, mon
                 key: self.headers[key] for key in ("Authorization", "X-IILP-Timestamp", "X-IILP-Nonce", "X-IILP-Signature", "Content-Type")
             })
             received.append(result)
+            if len(received) == 1:
+                # Simulate the receiver committing the inbox row while its ACK is lost.
+                self.close_connection = True
+                return
             response = result.content
             self.send_response(result.status_code)
             self.send_header("Content-Type", "application/json")
@@ -248,13 +253,13 @@ def test_two_gateway_signed_delivery_over_mutual_tls_persists_once(tmp_path, mon
             connection.close()
 
     try:
-        first_status, first_ack = send_once()
-        second_status, second_ack = send_once()
-        assert first_status == second_status == 202
-        assert first_ack["messageId"] == second_ack["messageId"] == "fed-e2e-0001"
-        assert first_ack["duplicate"] is False
-        assert second_ack["duplicate"] is True
-        assert all(item.status_code == 202 for item in received)
+        with pytest.raises(http.client.HTTPException):
+            send_once()
+        retry_status, retry_ack = send_once()
+        assert retry_status == 202
+        assert retry_ack["messageId"] == "fed-e2e-0001"
+        assert retry_ack["duplicate"] is True
+        assert received[0].status_code == received[1].status_code == 202
         stored = receiver.get("/api/iilp/v1/federation/messages", headers=admin)
         assert len(stored.json()["messages"]) == 1
         assert stored.json()["messages"][0]["payload"] == {"invoice": "INV-E2E-1"}
