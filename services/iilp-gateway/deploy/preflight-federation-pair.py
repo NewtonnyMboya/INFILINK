@@ -93,7 +93,8 @@ def main() -> int:
         if len(endpoints) != 1 or len(tokens) != 1:
             raise ValueError(f"{side}: configure exactly one opposite peer endpoint and token for pair bootstrap")
         tls = getattr(args, f"{side}_tls")
-        cert_check(tls / "ca.pem", tls / "client.pem", tls / "client.key", "sslclient")
+        # The local client certificate is authenticated by the *remote* gateway.
+        # Validate it against the receiver's trust bundle, not our own bundle.
         endpoint_value = next(iter(endpoints.values()))
         require_real(f"{side} peer endpoint", endpoint_value)
         endpoint = urlparse(endpoint_value)
@@ -108,7 +109,11 @@ def main() -> int:
         raise ValueError("each gateway endpoint map must point to the opposite gateway ID")
     if west["peer_host"] == east["peer_host"]:
         raise ValueError("gateway peer endpoints must use distinct DNS names")
-    # The west server certificate is presented to east, and vice versa.
+    # Each trust bundle belongs to the receiving gateway and must trust the
+    # opposite gateway's client and server leaves. This supports independent
+    # CA roots: west trusts east-ca; east trusts west-ca.
+    cert_check(east["tls"] / "ca.pem", west["tls"] / "client.pem", west["tls"] / "client.key", "sslclient")
+    cert_check(west["tls"] / "ca.pem", east["tls"] / "client.pem", east["tls"] / "client.key", "sslclient")
     cert_check(east["tls"] / "ca.pem", args.west_server_cert, args.west_server_key, "sslserver", east["peer_host"])
     cert_check(west["tls"] / "ca.pem", args.east_server_cert, args.east_server_key, "sslserver", west["peer_host"])
     for side in ("west", "east"):
