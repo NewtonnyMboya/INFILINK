@@ -192,6 +192,15 @@ class FederationPeerCreate(BaseModel):
     gateway_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
     display_name: str = Field(min_length=2, max_length=120)
 
+class InfilinkAlertWebhookEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event: str = Field(pattern=r"^(firing|resolved)$")
+    alert_code: str = Field(pattern=r"^[a-z][a-z0-9_]{1,95}$")
+    severity: str = Field(pattern=r"^(critical|warning|info)$")
+    message: str = Field(min_length=1, max_length=1000)
+    transition_version: int = Field(ge=1)
+    occurred_at: str = Field(min_length=10, max_length=64)
+
 
 def authenticated_gateway_peer(authorization: str | None = Header(default=None)) -> dict[str, str]:
     raw_token = bearer_value(authorization)
@@ -405,6 +414,61 @@ def operations_metrics() -> dict[str, Any]:
         "workers": worker_metrics,
         "alerts": alerts,
     }
+
+
+@app.post("/api/iilp/v1/webhooks/alerts", status_code=202)
+async def receive_infilink_alert_webhook(
+    request: Request,
+    idempotency_key: str = Header(alias="Idempotency-Key", min_length=16, max_length=128),
+    timestamp: str = Header(alias="X-INFILINK-Timestamp", min_length=1, max_length=16),
+    nonce: str = Header(alias="X-INFILINK-Nonce", min_length=16, max_length=128),
+    signature: str = Header(alias="X-INFILINK-Signature", min_length=64, max_length=64),
+) -> dict[str, Any]:
+    """Accept a signed IILP alert event once; duplicates are acknowledged idempotently."""
+    secret = os.getenv("IILP_ALERT_RECEIVER_SECRET", "")
+    if len(secret) < 32:
+        raise HTTPException(status_code=503, detail="INFILINK alert receiver is not configured securely.")
+    try:
+        sent_at = int(timestamp)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid webhook timestamp.")
+    if abs(int(time.time()) - sent_at) > MAX_CLOCK_SKEW_SECONDS:
+        raise HTTPException(status_code=401, detail="Webhook timestamp is outside the allowed window.")
+    if not all(char.isalnum() or char in "-_." for char in nonce):
+        raise HTTPException(status_code=400, detail="Invalid webhook nonce.")
+    raw = await request.body()
+    if len(raw) > 16_384:
+        raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+    canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + idempotency_key.encode() + b"\n" + raw
+    expected = hmac.new(secret.encode(), canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature.lower()):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+    try:
+        payload = InfilinkAlertWebhookEvent.model_validate_json(raw)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Invalid INFILINK alert event payload.")
+    payload_json = json.dumps(payload.model_dump(), separators=(",", ":"), sort_keys=True)
+    payload_hash = hashlib.sha256(raw).hexdigest()
+    received_at = iso_now()
+    with connect_db() as conn:
+        existing = conn.execute(
+            "SELECT payload_hash FROM alert_webhook_receipts WHERE idempotency_key=?",
+            (idempotency_key,),
+        ).fetchone()
+        if existing is not None:
+            if not hmac.compare_digest(existing["payload_hash"], payload_hash):
+                raise HTTPException(status_code=409, detail="Idempotency key was already used for a different event.")
+            return {"status": "duplicate", "idempotency_key": idempotency_key}
+        try:
+            conn.execute(
+                """INSERT INTO alert_webhook_receipts
+                   (idempotency_key, nonce, payload_hash, payload_json, received_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (idempotency_key, nonce, payload_hash, payload_json, received_at),
+            )
+        except INTEGRITY_ERRORS:
+            raise HTTPException(status_code=409, detail="Webhook nonce has already been used.")
+    return {"status": "accepted", "idempotency_key": idempotency_key}
 
 
 @app.post("/api/iilp/v1/operations/alerts/synchronize", dependencies=[Depends(require_admin)])

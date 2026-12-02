@@ -70,6 +70,93 @@ def configure_test_destination(client, partner_id, destination, message_types=No
     assert response.status_code == 201, response.text
 
 
+
+def signed_alert_webhook(client, secret, payload, key="alert-event-key-0001", nonce="alert-nonce-00000001", timestamp=None):
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    timestamp = str(int(time.time()) if timestamp is None else timestamp)
+    canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + key.encode() + b"\n" + raw
+    signature = hmac.new(secret.encode(), canonical, hashlib.sha256).hexdigest()
+    return client.post("/api/iilp/v1/webhooks/alerts", content=raw, headers={
+        "Idempotency-Key": key,
+        "X-INFILINK-Timestamp": timestamp,
+        "X-INFILINK-Nonce": nonce,
+        "X-INFILINK-Signature": signature,
+        "Content-Type": "application/json",
+    })
+
+
+def test_infilink_alert_receiver_accepts_and_deduplicates_signed_event(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    secret = "receiver-test-secret-" + "S" * 40
+    monkeypatch.setenv("IILP_ALERT_RECEIVER_SECRET", secret)
+    payload = {"event": "firing", "alert_code": "delivery_jobs_failed",
+               "severity": "critical", "message": "Failed delivery jobs require review.",
+               "transition_version": 1, "occurred_at": datetime.now(timezone.utc).isoformat()}
+    first = signed_alert_webhook(client, secret, payload)
+    assert first.status_code == 202, first.text
+    assert first.json()["status"] == "accepted"
+    duplicate = signed_alert_webhook(client, secret, payload, nonce="alert-nonce-00000002")
+    assert duplicate.status_code == 202
+    assert duplicate.json()["status"] == "duplicate"
+    with gateway.connect_db() as conn:
+        rows = conn.execute("SELECT idempotency_key FROM alert_webhook_receipts").fetchall()
+    assert len(rows) == 1
+
+
+def test_infilink_alert_receiver_rejects_bad_signature_replay_and_stale_timestamp(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    secret = "receiver-test-secret-" + "S" * 40
+    monkeypatch.setenv("IILP_ALERT_RECEIVER_SECRET", secret)
+    payload = {"event": "resolved", "alert_code": "delivery_jobs_failed",
+               "severity": "critical", "message": "Queue recovered.",
+               "transition_version": 2, "occurred_at": datetime.now(timezone.utc).isoformat()}
+    accepted = signed_alert_webhook(client, secret, payload)
+    assert accepted.status_code == 202
+    replay = signed_alert_webhook(client, secret, payload, key="another-event-key-0002")
+    assert replay.status_code == 409
+    stale = signed_alert_webhook(client, secret, payload, key="another-event-key-0003",
+                                 nonce="alert-nonce-00000003", timestamp=int(time.time()) - 600)
+    assert stale.status_code == 401
+    wrong = client.post("/api/iilp/v1/webhooks/alerts", content=b"{}", headers={
+        "Idempotency-Key": "another-event-key-0004", "X-INFILINK-Timestamp": str(int(time.time())),
+        "X-INFILINK-Nonce": "alert-nonce-00000004", "X-INFILINK-Signature": "0" * 64})
+    assert wrong.status_code == 401
+
+
+
+def test_infilink_dispatcher_delivers_signed_alert_to_builtin_receiver(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    import alert_dispatcher
+    secret = "receiver-test-secret-" + "D" * 40
+    monkeypatch.setenv("IILP_ALERT_RECEIVER_SECRET", secret)
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_SIGNING_SECRET", secret)
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://alerts.example.org/api/iilp/v1/webhooks/alerts")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "alerts.example.org")
+    captured = {}
+    def deliver_through_gateway(url, body, headers, timeout):
+        response = client.post(url.replace("https://alerts.example.org", ""), content=body, headers=headers)
+        captured["status"] = response.status_code
+        captured["body"] = response.json()
+        return response.status_code, response.content
+    monkeypatch.setattr(alert_dispatcher, "_post_https", deliver_through_gateway)
+    payload = {"event": "firing", "alert_code": "delivery_jobs_failed",
+               "severity": "critical", "message": "Failed jobs require review.",
+               "transition_version": 1, "occurred_at": datetime.now(timezone.utc).isoformat()}
+    alert_dispatcher._send_webhook(payload, "dispatcher-event-key-0001")
+    assert captured["status"] == 202
+    assert captured["body"]["status"] == "accepted"
+    with gateway.connect_db() as conn:
+        rows = conn.execute("SELECT idempotency_key FROM alert_webhook_receipts").fetchall()
+    assert len(rows) == 1
+
+def test_infilink_alert_receiver_requires_dedicated_secret(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    monkeypatch.delenv("IILP_ALERT_RECEIVER_SECRET", raising=False)
+    response = client.post("/api/iilp/v1/webhooks/alerts", headers={
+        "Idempotency-Key": "alert-event-key-0005", "X-INFILINK-Timestamp": str(int(time.time())),
+        "X-INFILINK-Nonce": "alert-nonce-00000005", "X-INFILINK-Signature": "0" * 64}, content=b"{}")
+    assert response.status_code == 503
+
 def test_partner_message_is_private_and_revocable(tmp_path, monkeypatch):
     client = setup_client(tmp_path, monkeypatch)
     token_a = register(client, "partner-a", "Partner A")
@@ -464,6 +551,7 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
         (9, "durable_federation_message_inbox"),
         (10, "governed_logical_service_routes"),
         (11, "message_logical_route_metadata"),
+        (12, "infilink_authenticated_alert_webhook_receiver"),
     ]
 
 
@@ -577,7 +665,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(
-                conn, ((12, "simulated_failure", broken_upgrade),)
+                conn, ((13, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db(db_path) as conn:
@@ -592,7 +680,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
             ).fetchall()
         ]
     assert "migration_partial_probe" not in tables
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
 
 def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
@@ -600,9 +688,9 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "IS_POSTGRES", False)
     monkeypatch.setattr(database, "DATABASE_URL", "")
     database.init_db(db_path)
-    with pytest.raises(RuntimeError, match="Missing migration 12"):
+    with pytest.raises(RuntimeError, match="Missing migration 13"):
         with database.connect_db(db_path) as conn:
-            database.apply_migrations(conn, ((13, "gap", lambda conn: None),))
+            database.apply_migrations(conn, ((14, "gap", lambda conn: None),))
 
 
 

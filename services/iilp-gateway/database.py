@@ -259,6 +259,22 @@ def _migration_add_alert_notification_outbox(conn) -> None:
     )
 
 
+def _migration_add_infilink_alert_receiver(conn) -> None:
+    """Persist authenticated inbound alert webhook receipts and replay guards."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS alert_webhook_receipts (
+            idempotency_key TEXT PRIMARY KEY,
+            nonce TEXT NOT NULL UNIQUE,
+            payload_hash TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            received_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_alert_webhook_received ON alert_webhook_receipts(received_at DESC)"
+    )
+
+
 def _migration_add_gateway_federation(conn) -> None:
     """Persist operator-governed gateway peers and independent replay protection."""
     conn.execute(
@@ -362,6 +378,7 @@ MIGRATIONS = (
     (9, "durable_federation_message_inbox", _migration_add_federation_inbox),
     (10, "governed_logical_service_routes", _migration_add_governed_service_routes),
     (11, "message_logical_route_metadata", _migration_add_message_route_metadata),
+    (12, "infilink_authenticated_alert_webhook_receiver", _migration_add_infilink_alert_receiver),
 )
 
 

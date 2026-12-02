@@ -52,3 +52,26 @@ Before production traffic:
 - Verify database backup restoration, operator access, secret rotation, monitoring, incident response and rollback.
 
 A healthy container or API does not establish downstream delivery, live bank connectivity or production certification. Do not enable financial/provider integrations until their contracts, credentials, sandbox tests and approvals are complete.
+
+
+## Android / Termux + Debian PRoot native runtime
+
+The Android development environment does not provide the Docker device cgroup or a systemd init process required by the Compose deployment above. For local development on that environment, the repository includes a separate native supervisor:
+
+```sh
+scripts/iilp-gateway.sh start
+scripts/iilp-gateway.sh status
+scripts/iilp-gateway.sh health
+scripts/iilp-gateway.sh logs
+scripts/iilp-gateway.sh stop
+```
+
+The controller runs the FastAPI gateway as `app:app` on loopback port 8100, checks both `/health` and `/ready`, and restarts a child process after a non-zero exit with bounded exponential backoff. Nginx can proxy `/iilp/` to the gateway. The runtime configuration is stored outside source control at `runtime/iilp-gateway.env`; it must remain mode `0600` or `0400`. The generated administrator key and token pepper are independent random secrets.
+
+The local PostgreSQL instance uses a dedicated `iilp_gateway` database and the non-superuser `iilp_gateway_runtime` role. It is separate from the INFILINK identity database named `infilink`. The Android/PRoot configuration connects through the Termux Unix-domain socket; the current PostgreSQL host rules reject TCP connections. Do not change those rules to expose this development database.
+
+The delivery worker remains disabled until an approved local delivery adapter or complete federation mTLS configuration is supplied. The built-in INFILINK alert receiver is `POST /api/iilp/v1/webhooks/alerts`. It authenticates `X-INFILINK-Timestamp`, `X-INFILINK-Nonce`, `Idempotency-Key` and `X-INFILINK-Signature` using HMAC-SHA256 over `timestamp\nnonce\nidempotency-key\nraw-body`; timestamps are limited to the configured clock-skew window, nonces are single-use, and idempotency receipts are stored in `alert_webhook_receipts`. Configure `IILP_ALERT_RECEIVER_SECRET` and `IILP_ALERT_WEBHOOK_SIGNING_SECRET` to the same independent random secret in the protected runtime file. Keep the URL on HTTPS port 443 and allowlist only its exact hostname.
+
+The alert dispatcher is enabled in the current local test runtime only after a successful signed live delivery through the receiver; the firing and resolved test notifications were both persisted as delivered. The current public ingress is a Cloudflare Quick Tunnel, whose generated hostname is temporary and has no uptime guarantee. Its URL is kept only in the ignored, mode-0600 runtime file. If the tunnel process stops or its URL changes, outbound notifications will fail until a new stable HTTPS destination is configured and tested. For durable operation, replace the Quick Tunnel with a named Cloudflare Tunnel on a domain you control and supervise that tunnel separately. Do not treat this temporary endpoint as production-grade availability.
+
+This native controller is a local PRoot development aid, not a replacement for the hardened production Compose deployment, a host init system, or an Android boot service. It supervises processes while the controller's environment is running; it does not automatically start after an Android reboot or when Android terminates Termux. Start it again after reopening the Debian environment. Production still requires TLS-verified PostgreSQL, managed secrets, backups/PITR, external monitoring and provider-controlled acceptance testing.

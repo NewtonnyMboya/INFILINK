@@ -163,6 +163,20 @@ def _send_webhook(payload: dict, event_key: str) -> None:
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "Idempotency-Key": event_key}
+    signing_secret = os.getenv("IILP_ALERT_WEBHOOK_SIGNING_SECRET", "")
+    if signing_secret:
+        if len(signing_secret) < 32:
+            raise ValueError("Alert webhook signing secret is too short")
+        timestamp = str(int(time.time()))
+        nonce = uuid.uuid4().hex
+        canonical = (timestamp.encode() + b"\n" + nonce.encode() + b"\n"
+                     + event_key.encode() + b"\n" + body)
+        headers["X-INFILINK-Timestamp"] = timestamp
+        headers["X-INFILINK-Nonce"] = nonce
+        import hmac
+        headers["X-INFILINK-Signature"] = hmac.new(
+            signing_secret.encode(), canonical, hashlib.sha256
+        ).hexdigest()
     token = os.getenv("IILP_ALERT_WEBHOOK_BEARER_TOKEN", "")
     if token:
         if "\r" in token or "\n" in token:

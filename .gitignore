@@ -29,3 +29,7 @@ coverage/
 
 # SQLite runtime databases
 *.sqlite3
+runtime/
+*.swp
+*.sqlite3-wal
+*.sqlite3-shm
