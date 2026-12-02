@@ -556,6 +556,7 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
         (10, "governed_logical_service_routes"),
         (11, "message_logical_route_metadata"),
         (12, "infilink_authenticated_alert_webhook_receiver"),
+        (13, "signed_global_naming_registry"),
     ]
 
 

@@ -861,43 +861,6 @@ def list_registered_services(
                          for row in rows]}
 
 
-@app.post("/api/iilp/v1/registry/services/{service_id}/{action}", dependencies=[Depends(require_admin)])
-def change_service_status(service_id: str, action: str) -> dict[str, str]:
-    """Operator-controlled activation, suspension or retirement with audit trail."""
-    transitions = {"activate": "active", "suspend": "suspended", "retire": "retired"}
-    if action not in transitions:
-        raise HTTPException(status_code=404, detail="Unknown service registry action.")
-    new_status = transitions[action]
-    now = iso_now()
-    with connect_db() as conn:
-        row = conn.execute(
-            "SELECT partner_id, status FROM iilp_services WHERE service_id=?", (service_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="IILP service not found.")
-        if row["status"] in {"retired"} or (row["status"] == "suspended" and action == "activate"):
-            raise HTTPException(status_code=409, detail="Service status transition is not permitted.")
-        conn.execute(
-            """UPDATE iilp_services SET status=?, updated_at=?,
-                 verified_at=CASE WHEN ?='active' THEN ? ELSE verified_at END,
-                 verified_by=CASE WHEN ?='active' THEN 'operator' ELSE verified_by END
-               WHERE service_id=?""",
-            (new_status, now, new_status, now, new_status, service_id),
-        )
-        address_row = conn.execute(
-            "SELECT logical_address FROM iilp_services WHERE service_id=?", (service_id,)
-        ).fetchone()
-        if address_row and address_row["logical_address"].startswith("iilp://infilink/"):
-            _publish_signed_registry_record(
-                conn, service_id,
-                "active" if new_status == "active" else ("revoked" if new_status == "retired" else "suspended")
-            )
-
-    audit_event(row["partner_id"], f"service.{action}", "success", f"Service {service_id} status set to {new_status}")
-    return {"service_id": service_id, "status": new_status}
-
-
-
 class RegistryRenewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expires_in_days: int = Field(default=90, ge=1, le=365)
@@ -931,6 +894,43 @@ def registry_public_key() -> dict[str, str]:
 def revoke_registry_record(service_id: str) -> dict[str, str]:
     """Revoke a registered name and sign a revocation tombstone."""
     return change_service_status(service_id, "retire")
+
+
+@app.post("/api/iilp/v1/registry/services/{service_id}/{action}", dependencies=[Depends(require_admin)])
+def change_service_status(service_id: str, action: str) -> dict[str, str]:
+    """Operator-controlled activation, suspension or retirement with audit trail."""
+    transitions = {"activate": "active", "suspend": "suspended", "retire": "retired", "revoke": "retired"}
+    if action not in transitions:
+        raise HTTPException(status_code=404, detail="Unknown service registry action.")
+    new_status = transitions[action]
+    now = iso_now()
+    with connect_db() as conn:
+        row = conn.execute(
+            "SELECT partner_id, status FROM iilp_services WHERE service_id=?", (service_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="IILP service not found.")
+        if row["status"] in {"retired"} or (row["status"] == "suspended" and action == "activate"):
+            raise HTTPException(status_code=409, detail="Service status transition is not permitted.")
+        conn.execute(
+            """UPDATE iilp_services SET status=?, updated_at=?,
+                 verified_at=CASE WHEN ?='active' THEN ? ELSE verified_at END,
+                 verified_by=CASE WHEN ?='active' THEN 'operator' ELSE verified_by END
+               WHERE service_id=?""",
+            (new_status, now, new_status, now, new_status, service_id),
+        )
+        address_row = conn.execute(
+            "SELECT logical_address FROM iilp_services WHERE service_id=?", (service_id,)
+        ).fetchone()
+        if address_row and address_row["logical_address"].startswith("iilp://infilink/"):
+            _publish_signed_registry_record(
+                conn, service_id,
+                "active" if new_status == "active" else ("revoked" if new_status == "retired" else "suspended")
+            )
+
+    audit_event(row["partner_id"], f"service.{action}", "success", f"Service {service_id} status set to {new_status}")
+    return {"service_id": service_id, "status": new_status}
+
 
 
 @app.post("/api/iilp/v1/registry/routes", dependencies=[Depends(require_admin)], status_code=201)
