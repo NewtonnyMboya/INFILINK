@@ -365,6 +365,29 @@ def _migration_add_message_route_metadata(conn) -> None:
         conn.execute("ALTER TABLE federation_inbox ADD COLUMN logical_address TEXT")
 
 
+
+def _migration_add_signed_global_registry(conn) -> None:
+    """Persist versioned Ed25519-signed naming records and lifecycle state."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS iilp_registry_records (
+            service_id TEXT PRIMARY KEY REFERENCES iilp_services(service_id) ON DELETE RESTRICT,
+            canonical_address TEXT NOT NULL UNIQUE,
+            record_version INTEGER NOT NULL CHECK(record_version >= 1),
+            status TEXT NOT NULL CHECK(status IN ('active','suspended','revoked')),
+            record_json TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            key_id TEXT NOT NULL,
+            public_key TEXT NOT NULL,
+            issued_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_iilp_registry_expiry ON iilp_registry_records(status, expires_at)"
+    )
+
+
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
 MIGRATIONS = (
@@ -379,6 +402,7 @@ MIGRATIONS = (
     (10, "governed_logical_service_routes", _migration_add_governed_service_routes),
     (11, "message_logical_route_metadata", _migration_add_message_route_metadata),
     (12, "infilink_authenticated_alert_webhook_receiver", _migration_add_infilink_alert_receiver),
+    (13, "signed_global_naming_registry", _migration_add_signed_global_registry),
 )
 
 

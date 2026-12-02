@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import json
@@ -6,6 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 import app as gateway
 import database
@@ -22,6 +24,8 @@ def setup_client(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "DB_PATH", str(tmp_path / "test.sqlite3"))
     monkeypatch.setattr(gateway, "ADMIN_KEY", "A" * 48)
     monkeypatch.setattr(gateway, "TOKEN_PEPPER", "P" * 48)
+    monkeypatch.setenv("IILP_REGISTRY_SIGNING_PRIVATE_KEY", "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=")
+    monkeypatch.setenv("IILP_REGISTRY_SIGNING_KEY_ID", "test-registry-ed25519-v1")
     gateway.init_db()
     return TestClient(gateway.app)
 
@@ -1616,3 +1620,90 @@ def test_revoked_federation_peer_cannot_deliver_or_write_inbox(tmp_path, monkeyp
     inbox = client.get("/api/iilp/v1/federation/messages", headers=admin)
     assert inbox.status_code == 200
     assert [item["message_id"] for item in inbox.json()["messages"]] == ["revoke-test-0001"]
+
+
+def test_global_registry_activation_signs_records_and_resolution_verifies_them(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-global-registry", "Global Registry Partner")
+    registration = {
+        "logical_address": "iilp://infilink/Payments.KE/api/v1",
+        "service_name": "Payments API", "service_type": "payments.api",
+        "protocol_versions": ["1.0"],
+    }
+    created = signed_service_post(client, token, registration)
+    assert created.status_code == 201, created.text
+    service_id = created.json()["service_id"]
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    activated = client.post(f"/api/iilp/v1/registry/services/{service_id}/activate", headers=admin)
+    assert activated.status_code == 200, activated.text
+    resolved = client.get("/api/iilp/v1/registry/resolve",
+        params={"address": "iilp://infilink/payments.ke/api/v1"},
+        headers={"Authorization": f"Bearer {token}"})
+    assert resolved.status_code == 200, resolved.text
+    signed = resolved.json()["signed_registry_record"]
+    record = signed["record"]
+    assert record["canonical_address"] == "iilp://infilink/payments.ke/api/v1"
+    assert record["status"] == "active" and record["record_version"] == 1
+    public = Ed25519PublicKey.from_public_bytes(base64.b64decode(signed["public_key"]))
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    public.verify(base64.b64decode(signed["signature"]), canonical)
+    assert signed["algorithm"] == "Ed25519"
+
+
+def test_registry_renewal_versions_and_signed_revocation(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-renew-registry", "Renew Registry Partner")
+    created = signed_service_post(client, token, {
+        "logical_address": "iilp://infilink/catalog",
+        "service_name": "Catalog", "service_type": "catalog.api",
+        "protocol_versions": ["1.0"],
+    })
+    assert created.status_code == 201, created.text
+    service_id = created.json()["service_id"]
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    assert client.post(f"/api/iilp/v1/registry/services/{service_id}/activate", headers=admin).status_code == 200
+    renewed = client.post(f"/api/iilp/v1/registry/services/{service_id}/renew",
+                          headers=admin, json={"expires_in_days": 120})
+    assert renewed.status_code == 200, renewed.text
+    assert renewed.json()["record"]["record_version"] == 2
+    assert renewed.json()["record"]["expires_at"] > renewed.json()["record"]["issued_at"]
+    revoked = client.post(f"/api/iilp/v1/registry/services/{service_id}/revoke", headers=admin)
+    assert revoked.status_code == 200, revoked.text
+    denied = client.get("/api/iilp/v1/registry/resolve",
+        params={"address": "iilp://infilink/catalog"},
+        headers={"Authorization": f"Bearer {token}"})
+    assert denied.status_code == 404
+    with gateway.connect_db() as conn:
+        record = conn.execute("SELECT status,record_version FROM iilp_registry_records WHERE service_id=?",
+                              (service_id,)).fetchone()
+    assert record["status"] == "revoked" and record["record_version"] == 3
+
+
+def test_global_registry_activation_fails_closed_without_signing_key(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-no-signing", "No Signing Key Partner")
+    created = signed_service_post(client, token, {
+        "logical_address": "iilp://infilink/unsigned",
+        "service_name": "Unsigned", "service_type": "registry.test",
+        "protocol_versions": ["1.0"],
+    })
+    assert created.status_code == 201
+    monkeypatch.delenv("IILP_REGISTRY_SIGNING_PRIVATE_KEY")
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    activated = client.post(
+        f"/api/iilp/v1/registry/services/{created.json()['service_id']}/activate", headers=admin)
+    assert activated.status_code == 503
+    with gateway.connect_db() as conn:
+        service = conn.execute("SELECT status FROM iilp_services WHERE service_id=?",
+                               (created.json()["service_id"],)).fetchone()
+    assert service["status"] == "pending"
+
+
+def test_signed_registry_migration_is_version_thirteen(tmp_path, monkeypatch):
+    setup_client(tmp_path, monkeypatch)
+    with gateway.connect_db() as conn:
+        migration = conn.execute("SELECT name FROM schema_migrations WHERE version=13").fetchone()
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(iilp_registry_records)").fetchall()}
+    assert migration["name"] == "signed_global_naming_registry"
+    assert {"service_id", "canonical_address", "record_version", "record_json",
+            "signature", "key_id", "public_key", "expires_at", "status"} <= columns

@@ -41,3 +41,12 @@ The global Internet remains the underlying connectivity fabric. IILP does not re
 ## API contract target
 
 The next API milestone should add authenticated registration and operator-controlled activation, public/partner resolution, renewal, transfer, and revocation routes. Existing governed service registration and route-binding APIs remain authoritative until those routes are implemented; this parser alone does not create, publish, or activate names.
+
+
+## Signed registry records (v1.1 implementation)
+
+Global and country-scoped names under `iilp://infilink/` are published only after operator activation. Activation creates a canonical JSON record signed with Ed25519. Resolver responses include the signed payload, signature, key identifier and public key; clients must pin the published key through a trusted bootstrap channel. The gateway itself verifies records against its configured signing key before resolving them.
+
+Configure `IILP_REGISTRY_SIGNING_PRIVATE_KEY` as base64-encoded 32-byte Ed25519 private key material in the protected runtime environment (never in Git). Configure a stable `IILP_REGISTRY_SIGNING_KEY_ID`. Without the key, activation, renewal and signed resolution of new-namespace names fail closed. Existing legacy logical addresses retain their previous resolution behavior during migration.
+
+Registry records default to 90 days. Operators can renew for 1–365 days. Suspension and retirement publish signed lifecycle records; retired names are not reusable automatically. Key rotation requires a planned overlap/trust-anchor distribution procedure before changing the active key ID.

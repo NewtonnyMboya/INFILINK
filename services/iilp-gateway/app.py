@@ -11,6 +11,7 @@ monitoring and a security review. SQLite is the local-development default.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -20,11 +21,14 @@ import uuid
 import time
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from database import DATABASE_URL, INTEGRITY_ERRORS, IS_POSTGRES as DATABASE_IS_POSTGRES, connect_db as database_connect_db, increment_usage, init_db as database_init_db
 from sentinel_client import emit_sentinel_event
@@ -75,6 +79,106 @@ def audit_event(partner_id: str | None, event_type: str, outcome: str, detail: s
         conn.execute("INSERT INTO audit_events(partner_id,event_type,outcome,detail,created_at) VALUES (?,?,?,?,?)",
                      (partner_id,event_type,outcome,detail[:240],iso_now()))
     emit_sentinel_event(event_type, outcome, partner_id)
+
+
+
+def _registry_signing_material():
+    """Load the Ed25519 private key from protected runtime configuration."""
+    encoded = os.getenv("IILP_REGISTRY_SIGNING_PRIVATE_KEY", "").strip()
+    key_id = os.getenv("IILP_REGISTRY_SIGNING_KEY_ID", "infilink-registry-ed25519-v1").strip()
+    if not encoded or not re.fullmatch(r"[A-Za-z0-9._-]{3,96}", key_id):
+        raise HTTPException(status_code=503, detail="IILP registry signing key is not configured.")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) != 32:
+            raise ValueError("Ed25519 private keys must contain exactly 32 bytes.")
+        private_key = Ed25519PrivateKey.from_private_bytes(raw)
+        public_key = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="IILP registry signing key configuration is invalid.") from exc
+    return private_key, key_id, base64.b64encode(public_key).decode("ascii")
+
+
+def _publish_signed_registry_record(conn, service_id: str, record_status: str,
+                                   expires_in_days: int = 90) -> dict[str, Any]:
+    """Create a canonical, versioned Ed25519 signature for a registry lifecycle transition."""
+    private_key, key_id, public_key = _registry_signing_material()
+    service = conn.execute(
+        """SELECT service_id, logical_address, partner_id, service_name, service_type,
+                  protocol_versions, status
+           FROM iilp_services WHERE service_id=?""",
+        (service_id,),
+    ).fetchone()
+    if service is None:
+        raise HTTPException(status_code=404, detail="IILP service not found.")
+    previous = conn.execute(
+        "SELECT record_version FROM iilp_registry_records WHERE service_id=?", (service_id,)
+    ).fetchone()
+    version = int(previous["record_version"]) + 1 if previous else 1
+    issued_at = iso_now()
+    expires_at = (utc_now() + timedelta(days=expires_in_days)).isoformat()
+    payload = {
+        "record_version": version,
+        "service_id": service["service_id"],
+        "canonical_address": service["logical_address"],
+        "partner_id": service["partner_id"],
+        "service_name": service["service_name"],
+        "service_type": service["service_type"],
+        "protocol_versions": json.loads(service["protocol_versions"]),
+        "status": record_status,
+        "issued_at": issued_at,
+        "expires_at": expires_at,
+        "key_id": key_id,
+    }
+    record_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    signature = base64.b64encode(private_key.sign(record_json.encode("utf-8"))).decode("ascii")
+    conn.execute(
+        """INSERT INTO iilp_registry_records
+           (service_id,canonical_address,record_version,status,record_json,signature,
+            key_id,public_key,issued_at,expires_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(service_id) DO UPDATE SET
+             canonical_address=excluded.canonical_address,
+             record_version=excluded.record_version,status=excluded.status,
+             record_json=excluded.record_json,signature=excluded.signature,
+             key_id=excluded.key_id,public_key=excluded.public_key,
+             issued_at=excluded.issued_at,expires_at=excluded.expires_at,
+             updated_at=excluded.updated_at""",
+        (service_id, service["logical_address"], version, record_status, record_json,
+         signature, key_id, public_key, issued_at, expires_at, issued_at),
+    )
+    return {"record": payload, "record_json": record_json, "signature": signature,
+            "key_id": key_id, "public_key": public_key}
+
+
+def _verify_signed_registry_record(row) -> dict[str, Any]:
+    """Verify against the configured trust anchor and enforce expiry/status."""
+    _private, configured_key_id, configured_public_key = _registry_signing_material()
+    if row["key_id"] != configured_key_id or not hmac.compare_digest(
+        row["public_key"], configured_public_key
+    ):
+        raise HTTPException(status_code=503, detail="Registry signing trust anchor mismatch.")
+    try:
+        public_bytes = base64.b64decode(row["public_key"], validate=True)
+        signature_bytes = base64.b64decode(row["signature"], validate=True)
+        Ed25519PublicKey.from_public_bytes(public_bytes).verify(
+            signature_bytes, row["record_json"].encode("utf-8")
+        )
+        payload = json.loads(row["record_json"])
+    except (InvalidSignature, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=503, detail="Registry record signature verification failed.") from exc
+    if payload.get("status") != "active" or row["status"] != "active":
+        raise HTTPException(status_code=404, detail="Active IILP registry record not found.")
+    try:
+        expires_at = datetime.fromisoformat(payload["expires_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Registry record expiry is invalid.") from exc
+    if expires_at <= utc_now():
+        raise HTTPException(status_code=404, detail="IILP registry record has expired.")
+    return payload
 
 
 def require_secret_config() -> None:
@@ -705,20 +809,37 @@ def resolve_service(
     address: str = Query(min_length=10, max_length=512),
     partner: dict[str, str] = Depends(authenticated_partner),
 ) -> dict[str, Any]:
-    """Resolve only active logical services; never return physical endpoint URLs."""
+    """Resolve active services; new global/country names require a valid signed record."""
     address = validate_logical_address(address)
     with connect_db() as conn:
         row = conn.execute(
             """SELECT service_id, logical_address, partner_id, service_name, service_type,
-                      protocol_versions, verified_at
+                      protocol_versions, verified_at, status
                FROM iilp_services WHERE logical_address=? AND status='active'""",
             (address,),
         ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Active IILP service not found.")
-    return {**dict(row), "protocol_versions": json.loads(row["protocol_versions"]),
-            "status": "active", "resolved_for": partner["partner_id"]}
-
+        if row is None:
+            raise HTTPException(status_code=404, detail="Active IILP service not found.")
+        signed = None
+        verified_record = None
+        if address.startswith("iilp://infilink/"):
+            signed = conn.execute(
+                """SELECT record_json,signature,key_id,public_key,status,expires_at
+                   FROM iilp_registry_records WHERE service_id=?""",
+                (row["service_id"],),
+            ).fetchone()
+            if signed is None:
+                raise HTTPException(status_code=404, detail="Signed IILP registry record not found.")
+            verified_record = _verify_signed_registry_record(signed)
+    result = {**dict(row), "protocol_versions": json.loads(row["protocol_versions"]),
+              "status": "active", "resolved_for": partner["partner_id"]}
+    if signed is not None:
+        result["signed_registry_record"] = {
+            "record": verified_record, "signature": signed["signature"],
+            "key_id": signed["key_id"], "public_key": signed["public_key"],
+            "algorithm": "Ed25519",
+        }
+    return result
 
 @app.get("/api/iilp/v1/registry/services", dependencies=[Depends(require_admin)])
 def list_registered_services(
@@ -763,8 +884,53 @@ def change_service_status(service_id: str, action: str) -> dict[str, str]:
                WHERE service_id=?""",
             (new_status, now, new_status, now, new_status, service_id),
         )
+        address_row = conn.execute(
+            "SELECT logical_address FROM iilp_services WHERE service_id=?", (service_id,)
+        ).fetchone()
+        if address_row and address_row["logical_address"].startswith("iilp://infilink/"):
+            _publish_signed_registry_record(
+                conn, service_id,
+                "active" if new_status == "active" else ("revoked" if new_status == "retired" else "suspended")
+            )
+
     audit_event(row["partner_id"], f"service.{action}", "success", f"Service {service_id} status set to {new_status}")
     return {"service_id": service_id, "status": new_status}
+
+
+
+class RegistryRenewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expires_in_days: int = Field(default=90, ge=1, le=365)
+
+
+@app.post("/api/iilp/v1/registry/services/{service_id}/renew", dependencies=[Depends(require_admin)])
+def renew_registry_record(service_id: str, body: RegistryRenewRequest) -> dict[str, Any]:
+    """Renew an active global/country name with a new signed version."""
+    with connect_db() as conn:
+        service = conn.execute(
+            "SELECT logical_address,status FROM iilp_services WHERE service_id=?", (service_id,)
+        ).fetchone()
+        if service is None:
+            raise HTTPException(status_code=404, detail="IILP service not found.")
+        if service["status"] != "active" or not service["logical_address"].startswith("iilp://infilink/"):
+            raise HTTPException(status_code=409, detail="Only active v1 namespace services can be renewed.")
+        signed = _publish_signed_registry_record(conn, service_id, "active", body.expires_in_days)
+    audit_event(None, "registry.record.renewed", "success", f"Registry record renewed for {service_id}")
+    return {"service_id": service_id, **signed, "expires_in_days": body.expires_in_days}
+
+
+@app.get("/api/iilp/v1/registry/keys")
+def registry_public_key() -> dict[str, str]:
+    """Publish the registry verification key; clients must pin this trust anchor."""
+    _private, key_id, public_key = _registry_signing_material()
+    return {"key_id": key_id, "algorithm": "Ed25519", "public_key": public_key}
+
+
+@app.post("/api/iilp/v1/registry/services/{service_id}/revoke",
+          dependencies=[Depends(require_admin)])
+def revoke_registry_record(service_id: str) -> dict[str, str]:
+    """Revoke a registered name and sign a revocation tombstone."""
+    return change_service_status(service_id, "retire")
 
 
 @app.post("/api/iilp/v1/registry/routes", dependencies=[Depends(require_admin)], status_code=201)
