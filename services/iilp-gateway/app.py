@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from database import DATABASE_URL, INTEGRITY_ERRORS, IS_POSTGRES as DATABASE_IS_POSTGRES, connect_db as database_connect_db, increment_usage, init_db as database_init_db
 from sentinel_client import emit_sentinel_event
+from naming import IILPNameError, parse_iilp_name
 
 APP_VERSION = "0.2.0"
 GATEWAY_ID = os.getenv("IILP_GATEWAY_ID", "infilink-gateway").strip()
@@ -629,9 +630,18 @@ def list_partner_destinations(partner_id: str) -> dict[str, list[dict[str, Any]]
 
 
 def validate_logical_address(address: str) -> str:
-    """Validate the IILP logical namespace; never accept a network endpoint."""
-    if address != address.strip() or "\\" in address or any(ord(ch) < 33 for ch in address):
+    """Validate and canonicalize IILP v1 names while retaining legacy address compatibility."""
+    if not isinstance(address, str) or address != address.strip() or "\\" in address or any(ord(ch) < 33 for ch in address):
         raise HTTPException(status_code=422, detail="Invalid IILP logical address.")
+    # New global/country namespace. This parser enforces the iilp://infilink/
+    # authority, ISO country suffixes, reserved labels and canonical lowercase.
+    if address.lower().startswith("iilp://infilink/"):
+        try:
+            return parse_iilp_name(address).canonical
+        except IILPNameError as exc:
+            raise HTTPException(status_code=422, detail="Invalid IILP v1 logical name.") from exc
+
+    # Legacy logical service addresses remain accepted during the v1 migration.
     match = re.fullmatch(
         r"iilp://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:/([A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]+)*))?",
         address,
@@ -643,7 +653,6 @@ def validate_logical_address(address: str) -> str:
         if re.search(r"%(?![0-9A-Fa-f]{2})", path):
             raise HTTPException(status_code=422, detail="Invalid percent-encoding in IILP address.")
     return address
-
 
 @app.post("/api/iilp/v1/partner/services", status_code=201)
 async def register_service(

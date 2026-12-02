@@ -1,6 +1,8 @@
 import pytest
 
 from naming import IILPNameError, format_iilp_name, naming_scope, parse_iilp_name
+from fastapi import HTTPException
+from app import validate_logical_address
 
 
 def test_global_name_is_canonical_and_global_by_default():
@@ -57,3 +59,25 @@ def test_invalid_names_are_rejected(value):
 def test_invalid_country_code_is_rejected_by_formatter():
     with pytest.raises(IILPNameError):
         format_iilp_name("payments", "zz")
+
+
+
+def test_gateway_uses_canonical_global_and_country_scoped_names():
+    assert validate_logical_address("iilp://infilink/Payments") == "iilp://infilink/payments"
+    assert validate_logical_address("iilp://infilink/Payments.KE/API") == "iilp://infilink/payments.ke/api"
+
+
+@pytest.mark.parametrize("value", [
+    "iilp://infilink/admin",
+    "iilp://infilink/payments.zz",
+    "iilp://infilink/payments?target=https://example.com",
+    "iilp://infilink/payments/../admin",
+])
+def test_gateway_rejects_invalid_new_namespace_names(value):
+    with pytest.raises(HTTPException) as error:
+        validate_logical_address(value)
+    assert error.value.status_code == 422
+
+
+def test_legacy_logical_addresses_remain_accepted_during_migration():
+    assert validate_logical_address("iilp://payments.example/payments") == "iilp://payments.example/payments"
