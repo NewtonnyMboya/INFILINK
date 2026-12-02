@@ -126,3 +126,59 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+
+  federation-probe-worker:
+    image: infilink-iilp-gateway:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - ${IILP_RUNTIME_ENV_FILE:-/etc/infilink/iilp-gateway.env}
+      - ${IILP_FEDERATION_RUNTIME_ENV_FILE:?Set worker-only federation runtime env file}
+    environment:
+      IILP_FEDERATION_CA_FILE: /run/iilp-federation/ca.pem
+      IILP_FEDERATION_CLIENT_CERT_FILE: /run/iilp-federation/client.pem
+      IILP_FEDERATION_CLIENT_KEY_FILE: /run/iilp-federation/client.key
+      IILP_FEDERATION_PROBE_INTERVAL_SECONDS: ${IILP_FEDERATION_PROBE_INTERVAL_SECONDS:-60}
+    command: ["python", "federation_probe_worker.py"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    volumes:
+      - ${IILP_FEDERATION_TLS_DIR:?Set protected federation TLS directory}:/run/iilp-federation:ro
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os; from datetime import datetime, timezone; import app;
+          worker_id = os.getenv('IILP_FEDERATION_PROBE_WORKER_ID', 'iilp-federation-probe-1');
+          interval = int(os.getenv('IILP_FEDERATION_PROBE_INTERVAL_SECONDS', '60'));
+          exec("with app.connect_db() as c: row = c.execute('SELECT status, last_seen_at FROM worker_heartbeats WHERE worker_id = ?', (worker_id,)).fetchone()");
+          assert row and row['status'] == 'running', 'probe worker heartbeat missing or not running';
+          seen = datetime.fromisoformat(row['last_seen_at']);
+          assert (datetime.now(timezone.utc) - seen.astimezone(timezone.utc)).total_seconds() < max(180, interval * 3), 'probe worker heartbeat stale'
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

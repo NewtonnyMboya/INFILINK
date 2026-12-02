@@ -387,6 +387,35 @@ def _migration_add_signed_global_registry(conn) -> None:
         "CREATE INDEX IF NOT EXISTS idx_iilp_registry_expiry ON iilp_registry_records(status, expires_at)"
     )
 
+def _migration_add_federation_peer_probes(conn) -> None:
+    """Persist authenticated outbound federation health-check results."""
+    if IS_POSTGRES:
+        columns = {row["column_name"] for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='federation_peers'"
+        ).fetchall()}
+    else:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(federation_peers)").fetchall()}
+    additions = {
+        "last_probe_at": "TEXT",
+        "last_probe_status": "TEXT",
+        "last_probe_latency_ms": "DOUBLE PRECISION" if IS_POSTGRES else "REAL",
+    }
+    for name, sql_type in additions.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE federation_peers ADD COLUMN {name} {sql_type}")
+
+
+def _migration_add_federation_peer_liveness(conn) -> None:
+    """Track last authenticated contact from each trusted federation peer."""
+    if IS_POSTGRES:
+        columns = {row["column_name"] for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='federation_peers'"
+        ).fetchall()}
+    else:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(federation_peers)").fetchall()}
+    if "last_seen_at" not in columns:
+        conn.execute("ALTER TABLE federation_peers ADD COLUMN last_seen_at TEXT")
+
 
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
@@ -403,6 +432,8 @@ MIGRATIONS = (
     (11, "message_logical_route_metadata", _migration_add_message_route_metadata),
     (12, "infilink_authenticated_alert_webhook_receiver", _migration_add_infilink_alert_receiver),
     (13, "signed_global_naming_registry", _migration_add_signed_global_registry),
+    (14, "federation_peer_authenticated_liveness", _migration_add_federation_peer_liveness),
+    (15, "federation_peer_outbound_health_probes", _migration_add_federation_peer_probes),
 )
 
 
@@ -583,3 +614,5 @@ def init_db(db_path: str) -> None:
             conn.execute(statement)
         _record_schema_baseline(conn)
         apply_migrations(conn)
+
+[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

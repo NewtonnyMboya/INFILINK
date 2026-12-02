@@ -52,20 +52,23 @@ def _resolve_public(host: str) -> list[str]:
 
 
 def _post_mtls(url: str, body: bytes, headers: dict[str, str], timeout: float,
-               ca_file: str, cert_file: str, key_file: str) -> tuple[int, bytes]:
+               ca_file: str, cert_file: str, key_file: str,
+               path: str = "/api/iilp/v1/federation/messages") -> tuple[int, bytes]:
     parsed = urlsplit(url)
     host = parsed.hostname
     if (parsed.scheme != "https" or not host or parsed.username is not None
             or parsed.password is not None or parsed.port not in (None, 443)
             or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
         raise FederationConfigurationError("Federation endpoint must be a clean HTTPS origin on port 443")
+    if path not in {"/api/iilp/v1/federation/messages", "/api/iilp/v1/federation/handshake"}:
+        raise FederationConfigurationError("Federation request path is not approved")
     context = ssl.create_default_context(cafile=ca_file)
     context.load_cert_chain(certfile=cert_file, keyfile=key_file)
     last_error = None
     for address in _resolve_public(host):
         connection = _PinnedMTLSConnection(host, address, timeout, context)
         try:
-            connection.request("POST", "/api/iilp/v1/federation/messages", body=body, headers=headers)
+            connection.request("POST", path, body=body, headers=headers)
             response = connection.getresponse()
             payload = response.read(65537)
             if len(payload) > 65536:
@@ -138,3 +141,68 @@ def send_delivery(job: dict) -> dict:
     if not isinstance(ack, dict) or ack.get("messageId") != job["message_id"] or ack.get("status") != "accepted":
         raise FederationDeliveryError("Remote gateway acknowledgement does not match the message")
     return ack
+
+
+def probe_peer(gateway_id: str) -> dict:
+    """Perform a signed, identity-correlated mTLS handshake with one approved peer."""
+    started = time.monotonic()
+    try:
+        endpoints = json.loads(os.environ.get("IILP_FEDERATION_ENDPOINTS", "{}"))
+        credentials = json.loads(os.environ.get("IILP_FEDERATION_PEER_TOKENS", "{}"))
+        if not isinstance(endpoints, dict) or not isinstance(credentials, dict):
+            raise FederationConfigurationError("Federation endpoint and token maps must be JSON objects")
+        local_id = os.environ.get("IILP_GATEWAY_ID", "").strip()
+        endpoint = endpoints.get(gateway_id)
+        token = credentials.get(gateway_id)
+        if not local_id or not isinstance(endpoint, str) or not isinstance(token, str) or len(token) < 32:
+            raise FederationConfigurationError("Peer endpoint, local identity and outbound credential are required")
+        ca_file = os.environ.get("IILP_FEDERATION_CA_FILE", "")
+        cert_file = os.environ.get("IILP_FEDERATION_CLIENT_CERT_FILE", "")
+        key_file = os.environ.get("IILP_FEDERATION_CLIENT_KEY_FILE", "")
+        if not all(os.path.isfile(item) for item in (ca_file, cert_file, key_file)):
+            raise FederationConfigurationError("Federation CA, client certificate and private key files are required")
+        try:
+            timeout = float(os.environ.get("IILP_FEDERATION_TIMEOUT_SECONDS", "10"))
+        except ValueError as exc:
+            raise FederationConfigurationError("Federation timeout must be numeric") from exc
+        if not 1 <= timeout <= 60:
+            raise FederationConfigurationError("Federation timeout must be between 1 and 60 seconds")
+        payload = {"gateway_id": local_id, "protocol_version": "1.0"}
+        body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_urlsafe(24)
+        canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + body
+        signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "Authorization": "Bearer " + token, "X-IILP-Timestamp": timestamp,
+                   "X-IILP-Nonce": nonce, "X-IILP-Signature": signature}
+        status, response_body = _post_mtls(
+            endpoint, body, headers, timeout, ca_file, cert_file, key_file,
+            path="/api/iilp/v1/federation/handshake")
+        latency = round((time.monotonic() - started) * 1000, 3)
+        if status in (401, 403):
+            state = "authentication_failed"
+        elif status != 200:
+            state = "unhealthy"
+        else:
+            try:
+                ack = json.loads(response_body)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                ack = None
+            valid = (isinstance(ack, dict) and ack.get("status") == "authenticated"
+                     and ack.get("gateway_id") == gateway_id
+                     and ack.get("peer_gateway_id") == local_id
+                     and ack.get("protocol_version") == "1.0"
+                     and "signed-handshake" in ack.get("capabilities", []))
+            state = "healthy" if valid else "unhealthy"
+        return {"status": state, "latency_ms": latency}
+    except FederationConfigurationError:
+        return {"status": "configuration_error", "latency_ms": None}
+    except (TimeoutError, socket.timeout):
+        return {"status": "timeout", "latency_ms": round((time.monotonic() - started) * 1000, 3)}
+    except ssl.SSLError:
+        return {"status": "tls_error", "latency_ms": round((time.monotonic() - started) * 1000, 3)}
+    except (OSError, http.client.HTTPException, FederationDeliveryError):
+        return {"status": "unreachable", "latency_ms": round((time.monotonic() - started) * 1000, 3)}
+
+[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

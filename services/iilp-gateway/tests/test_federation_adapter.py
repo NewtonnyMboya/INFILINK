@@ -404,3 +404,46 @@ def test_mtls_certificate_rotation_accepts_old_and_new_client_cas_during_overlap
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_federation_probe_authenticates_peer_identity_and_signed_handshake(monkeypatch, tmp_path):
+    ca, cert, key = (tmp_path / name for name in ("ca.pem", "client.pem", "client.key"))
+    for path in (ca, cert, key): path.write_text("test-only-placeholder")
+    monkeypatch.setenv("IILP_GATEWAY_ID", "gateway-west-01")
+    monkeypatch.setenv("IILP_FEDERATION_ENDPOINTS", json.dumps({"gateway-east-01": "https://east.example.net"}))
+    monkeypatch.setenv("IILP_FEDERATION_PEER_TOKENS", json.dumps({"gateway-east-01": "T" * 48}))
+    monkeypatch.setenv("IILP_FEDERATION_CA_FILE", str(ca))
+    monkeypatch.setenv("IILP_FEDERATION_CLIENT_CERT_FILE", str(cert))
+    monkeypatch.setenv("IILP_FEDERATION_CLIENT_KEY_FILE", str(key))
+    captured = {}
+    def fake_post(url, body, headers, timeout, ca_file, cert_file, key_file, path):
+        captured.update(url=url, body=json.loads(body), headers=headers, path=path)
+        ack = {"status":"authenticated", "gateway_id":"gateway-east-01",
+               "peer_gateway_id":"gateway-west-01", "protocol_version":"1.0",
+               "capabilities":["signed-handshake"]}
+        return 200, json.dumps(ack).encode()
+    monkeypatch.setattr(adapter, "_post_mtls", fake_post)
+    result = adapter.probe_peer("gateway-east-01")
+    assert result["status"] == "healthy"
+    assert captured["path"] == "/api/iilp/v1/federation/handshake"
+    timestamp, nonce = captured["headers"]["X-IILP-Timestamp"], captured["headers"]["X-IILP-Nonce"]
+    canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + json.dumps(
+        captured["body"], separators=(",", ":"), sort_keys=True).encode()
+    expected = hmac.new(("T" * 48).encode(), canonical, hashlib.sha256).hexdigest()
+    assert hmac.compare_digest(expected, captured["headers"]["X-IILP-Signature"])
+
+
+def test_federation_probe_rejects_wrong_remote_identity(monkeypatch, tmp_path):
+    ca, cert, key = (tmp_path / name for name in ("ca.pem", "client.pem", "client.key"))
+    for path in (ca, cert, key): path.write_text("test-only-placeholder")
+    monkeypatch.setenv("IILP_GATEWAY_ID", "gateway-west-01")
+    monkeypatch.setenv("IILP_FEDERATION_ENDPOINTS", '{"gateway-east-01":"https://east.example.net"}')
+    monkeypatch.setenv("IILP_FEDERATION_PEER_TOKENS", '{"gateway-east-01":"' + "T" * 48 + '"}')
+    monkeypatch.setenv("IILP_FEDERATION_CA_FILE", str(ca))
+    monkeypatch.setenv("IILP_FEDERATION_CLIENT_CERT_FILE", str(cert))
+    monkeypatch.setenv("IILP_FEDERATION_CLIENT_KEY_FILE", str(key))
+    monkeypatch.setattr(adapter, "_post_mtls", lambda *a, **k: (200,
+        b'{"status":"authenticated","gateway_id":"attacker","peer_gateway_id":"gateway-west-01","protocol_version":"1.0","capabilities":["signed-handshake"]}'))
+    assert adapter.probe_peer("gateway-east-01")["status"] == "unhealthy"
+
+[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

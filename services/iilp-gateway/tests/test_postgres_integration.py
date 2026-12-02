@@ -395,7 +395,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db("unused-postgres-path") as conn:
             database.apply_migrations(
-                conn, ((14, "simulated_failure", broken_upgrade),)
+                conn, ((16, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db("unused-postgres-path") as conn:
@@ -406,7 +406,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()]
     assert table["name"] is None
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
 
 
@@ -662,3 +662,5 @@ def test_postgres_migration_runner_rejects_version_gaps(postgres_db):
         with database.connect_db("unused-postgres-path") as conn:
             conn.execute("DELETE FROM schema_migrations WHERE version = 3")
             database.apply_migrations(conn)
+
+[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

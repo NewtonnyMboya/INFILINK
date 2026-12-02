@@ -20,6 +20,7 @@ import secrets
 import uuid
 import time
 import re
+import ssl
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from typing import Any
@@ -345,6 +346,10 @@ def verify_gateway_signature(peer, raw, timestamp_header, nonce, signature):
             )
             conn.execute("DELETE FROM federation_nonces WHERE request_timestamp < ?",
                          (int(time.time()) - MAX_CLOCK_SKEW_SECONDS * 2,))
+            conn.execute(
+                "UPDATE federation_peers SET last_seen_at=? WHERE gateway_id=? AND status='active'",
+                (iso_now(), peer["gateway_id"]),
+            )
     except INTEGRITY_ERRORS:
         raise HTTPException(status_code=409, detail="IILP gateway nonce has already been used.")
 
@@ -385,6 +390,30 @@ def readiness() -> dict[str, str]:
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Gateway database is unavailable.") from exc
     return {"status": "ready", "database": "ok", "schema_version": str(version)}
+
+
+def federation_certificate_status() -> dict[str, Any]:
+    """Inspect the configured outbound mTLS client certificate without exposing its path."""
+    cert_file = os.getenv("IILP_FEDERATION_CLIENT_CERT_FILE", "").strip()
+    if not cert_file:
+        return {"status": "not_configured", "days_remaining": None}
+    if not os.path.isfile(cert_file):
+        return {"status": "unavailable", "days_remaining": None}
+    try:
+        decoded = ssl._ssl._test_decode_cert(cert_file)
+        expiry = ssl.cert_time_to_seconds(decoded["notAfter"])
+        remaining = int((expiry - time.time()) // 86400)
+    except (OSError, KeyError, ValueError, ssl.SSLError):
+        return {"status": "invalid", "days_remaining": None}
+    if remaining < 0:
+        state = "expired"
+    elif remaining <= int(os.getenv("IILP_ALERT_CERT_CRITICAL_DAYS", "7")):
+        state = "critical"
+    elif remaining <= int(os.getenv("IILP_ALERT_CERT_WARNING_DAYS", "30")):
+        state = "expiring"
+    else:
+        state = "valid"
+    return {"status": state, "days_remaining": remaining}
 
 
 @app.get("/api/iilp/v1/operations/metrics", dependencies=[Depends(require_admin)])
@@ -438,6 +467,32 @@ def operations_metrics() -> dict[str, Any]:
                FROM delivery_jobs WHERE status IN ('delivered','failed') AND updated_at>=?""",
             (recent_cutoff,),
         ).fetchone()
+        peer_rows = conn.execute(
+            "SELECT status, COUNT(*) AS count FROM federation_peers GROUP BY status"
+        ).fetchall()
+        active_peer_rows = conn.execute(
+            "SELECT gateway_id, last_seen_at, last_probe_at, last_probe_status, last_probe_latency_ms FROM federation_peers WHERE status='active'"
+        ).fetchall()
+        inbox_recent = conn.execute(
+            "SELECT COUNT(*) AS count FROM federation_inbox WHERE received_at>=?",
+            (recent_cutoff,),
+        ).fetchone()["count"]
+        active_federated_routes = conn.execute(
+            "SELECT COUNT(*) AS count FROM iilp_service_routes WHERE status='active' AND target_gateway_id IS NOT NULL"
+        ).fetchone()["count"]
+        unavailable_federated_routes = conn.execute(
+            """SELECT COUNT(*) AS count
+               FROM iilp_service_routes r
+               LEFT JOIN federation_peers p ON p.gateway_id=r.target_gateway_id
+               WHERE r.status='active' AND r.target_gateway_id IS NOT NULL
+                 AND (p.gateway_id IS NULL OR p.status<>'active')"""
+        ).fetchone()["count"]
+        federated_jobs = conn.execute(
+            """SELECT j.status, COUNT(*) AS count
+               FROM delivery_jobs j JOIN messages m
+                 ON m.partner_id=j.partner_id AND m.message_id=j.message_id
+               WHERE m.route_kind='federated' GROUP BY j.status"""
+        ).fetchall()
     counts = {name: 0 for name in ("pending", "processing", "delivered", "failed")}
     counts.update({row["status"]: row["count"] for row in rows})
     oldest_age = None
@@ -502,6 +557,69 @@ def operations_metrics() -> dict[str, Any]:
             "message": "Delivery work is queued but no fresh running worker heartbeat is present.",
             "stale_after_seconds": int(os.getenv("IILP_ALERT_WORKER_STALE_SECONDS", "120")),
         })
+    peer_stale_seconds = max(30, int(os.getenv("IILP_ALERT_PEER_STALE_SECONDS", "300")))
+    peer_stale_cutoff = (now - timedelta(seconds=peer_stale_seconds)).isoformat()
+    peer_liveness = {"healthy": 0, "stale": 0, "unknown": 0}
+    stale_peer_ids = []
+    peer_probe_metrics = {"healthy": 0, "unhealthy": 0, "unknown": 0}
+    unhealthy_probe_ids = []
+    for peer_row in active_peer_rows:
+        last_seen = peer_row["last_seen_at"]
+        if not last_seen:
+            peer_liveness["unknown"] += 1
+        elif last_seen < peer_stale_cutoff:
+            peer_liveness["stale"] += 1
+            stale_peer_ids.append(peer_row["gateway_id"])
+        else:
+            peer_liveness["healthy"] += 1
+        probe_status = peer_row["last_probe_status"]
+        if not peer_row["last_probe_at"] or not probe_status:
+            peer_probe_metrics["unknown"] += 1
+        elif probe_status == "healthy":
+            peer_probe_metrics["healthy"] += 1
+        else:
+            peer_probe_metrics["unhealthy"] += 1
+            unhealthy_probe_ids.append(peer_row["gateway_id"])
+    if stale_peer_ids:
+        alerts.append({
+            "code": "federation_peer_stale",
+            "severity": "warning",
+            "message": "An active federation peer has not made an authenticated request within the liveness window.",
+            "observed_count": len(stale_peer_ids),
+            "stale_after_seconds": peer_stale_seconds,
+        })
+
+    if unhealthy_probe_ids:
+        alerts.append({
+            "code": "federation_peer_probe_unhealthy",
+            "severity": "critical",
+            "message": "An active federation peer failed its latest authenticated outbound health probe.",
+            "observed_count": len(unhealthy_probe_ids),
+        })
+
+    certificate = federation_certificate_status()
+    certificate_severity = "critical" if certificate["status"] in {"expired", "critical", "invalid", "unavailable"} else "warning"
+    if certificate["status"] in {"expired", "critical", "invalid", "unavailable", "expiring"}:
+        alerts.append({
+            "code": "federation_client_certificate_unhealthy",
+            "severity": certificate_severity,
+            "message": "The configured outbound federation client certificate is expired, invalid, unavailable, or approaching expiry.",
+            "certificate_status": certificate["status"],
+            "days_remaining": certificate["days_remaining"],
+        })
+
+    if unavailable_federated_routes:
+        alerts.append({
+            "code": "federation_route_peer_unavailable",
+            "severity": "critical",
+            "message": "An active federated service route targets a peer that is not active.",
+            "observed_count": int(unavailable_federated_routes),
+        })
+
+    peer_counts = {name: 0 for name in ("pending", "active", "revoked")}
+    peer_counts.update({row["status"]: int(row["count"]) for row in peer_rows})
+    federated_queue = {name: 0 for name in ("pending", "processing", "delivered", "failed")}
+    federated_queue.update({row["status"]: int(row["count"]) for row in federated_jobs})
 
     return {
         "queue": counts,
@@ -517,6 +635,17 @@ def operations_metrics() -> dict[str, Any]:
         },
         "destinations": destination_metrics,
         "workers": worker_metrics,
+        "federation": {
+            "peers": peer_counts,
+            "peer_liveness": peer_liveness,
+            "peer_probes": peer_probe_metrics,
+            "peer_stale_after_seconds": peer_stale_seconds,
+            "client_certificate": certificate,
+            "inbox_received_24h": int(inbox_recent),
+            "active_routes": int(active_federated_routes),
+            "routes_with_unavailable_peers": int(unavailable_federated_routes),
+            "queue": federated_queue,
+        },
         "alerts": alerts,
     }
 
@@ -1131,7 +1260,7 @@ async def federation_handshake(
     audit_event(None, "federation.handshake", "success", f"Authenticated gateway {peer['gateway_id']}")
     return {"status": "authenticated", "gateway_id": GATEWAY_ID,
             "peer_gateway_id": peer["gateway_id"], "protocol_version": "1.0",
-            "capabilities": ["signed-handshake", "nonce-replay-protection", "peer-revocation"]}
+            "capabilities": ["signed-handshake", "nonce-replay-protection", "peer-revocation", "authenticated-peer-liveness"]}
 
 
 @app.post("/api/iilp/v1/federation/messages", status_code=202)
@@ -1430,3 +1559,5 @@ def get_partner_messages(
         item["messageType"] = item.pop("message_type")
         messages.append(item)
     return {"messages": messages}
+
+[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

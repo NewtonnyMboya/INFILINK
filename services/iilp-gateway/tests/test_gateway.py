@@ -557,6 +557,8 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
         (11, "message_logical_route_metadata"),
         (12, "infilink_authenticated_alert_webhook_receiver"),
         (13, "signed_global_naming_registry"),
+        (14, "federation_peer_authenticated_liveness"),
+        (15, "federation_peer_outbound_health_probes"),
     ]
 
 
@@ -670,7 +672,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(
-                conn, ((14, "simulated_failure", broken_upgrade),)
+                conn, ((16, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db(db_path) as conn:
@@ -685,7 +687,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
             ).fetchall()
         ]
     assert "migration_partial_probe" not in tables
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
 
 def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
@@ -693,9 +695,9 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "IS_POSTGRES", False)
     monkeypatch.setattr(database, "DATABASE_URL", "")
     database.init_db(db_path)
-    with pytest.raises(RuntimeError, match="Missing migration 14"):
+    with pytest.raises(RuntimeError, match="Missing migration 16"):
         with database.connect_db(db_path) as conn:
-            database.apply_migrations(conn, ((15, "gap", lambda conn: None),))
+            database.apply_migrations(conn, ((17, "gap", lambda conn: None),))
 
 
 
@@ -1708,3 +1710,131 @@ def test_signed_registry_migration_is_version_thirteen(tmp_path, monkeypatch):
     assert migration["name"] == "signed_global_naming_registry"
     assert {"service_id", "canonical_address", "record_version", "record_json",
             "signature", "key_id", "public_key", "expires_at", "status"} <= columns
+def test_operations_metrics_include_federation_peer_inbox_routes_and_queue(tmp_path, monkeypatch):
+    client = setup_client(tmp_path, monkeypatch)
+    register(client, "partner-sentinel-federation", "Sentinel Federation Partner")
+    now = datetime.now(timezone.utc).isoformat()
+    with gateway.connect_db() as conn:
+        for gateway_id, state in (("peer-active", "active"), ("peer-pending", "pending"),
+                                  ("peer-revoked", "revoked")):
+            conn.execute(
+                """INSERT INTO federation_peers
+                   (gateway_id, display_name, token_hash, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (gateway_id, gateway_id, "digest-" + gateway_id, state, now, now),
+            )
+        conn.execute(
+            """INSERT INTO federation_inbox
+               (id, source_gateway_id, message_id, partner_id, message_type,
+                message_timestamp, payload_json, received_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("inbox-sentinel-1", "peer-active", "remote-message-1",
+             "partner-sentinel-federation", "invoice.created", now, "{}", now),
+        )
+    response = client.get(
+        "/api/iilp/v1/operations/metrics",
+        headers={"Authorization": "Bearer " + "A" * 48},
+    )
+    assert response.status_code == 200, response.text
+    federation = response.json()["federation"]
+    assert federation["peers"] == {"pending": 1, "active": 1, "revoked": 1}
+    assert federation["inbox_received_24h"] == 1
+    assert federation["active_routes"] == 0
+    assert federation["routes_with_unavailable_peers"] == 0
+    assert federation["queue"] == {
+        "pending": 0, "processing": 0, "delivered": 0, "failed": 0
+    }
+
+
+def test_sentinel_detects_active_route_with_revoked_peer(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://sentinel-alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "sentinel-alerts.example.net")
+    client = setup_client(tmp_path, monkeypatch)
+    token = register(client, "partner-sentinel-route", "Sentinel Route Partner")
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    peer = client.post("/api/iilp/v1/federation/peers", headers=admin, json={"gateway_id": "sentinel-peer-east", "display_name": "East Gateway"})
+    assert peer.status_code == 201, peer.text
+    assert client.post("/api/iilp/v1/federation/peers/sentinel-peer-east/activate", headers=admin).status_code == 200
+    service = signed_service_post(client, token, {"logical_address": "iilp://sentinel.example/payments", "service_name": "Sentinel Payments", "service_type": "payments.receiver", "protocol_versions": ["1.0"]})
+    assert service.status_code == 201, service.text
+    service_id = service.json()["service_id"]
+    assert client.post(f"/api/iilp/v1/registry/services/{service_id}/activate", headers=admin).status_code == 200
+    route = client.post("/api/iilp/v1/registry/routes", headers=admin, json={"service_id": service_id, "target_gateway_id": "sentinel-peer-east", "destination_key": "approved-adapter"})
+    assert route.status_code == 201, route.text
+    assert client.post(f"/api/iilp/v1/registry/routes/{service_id}/activate", headers=admin).status_code == 200
+    assert client.post("/api/iilp/v1/federation/peers/sentinel-peer-east/revoke", headers=admin).status_code == 200
+    response = client.get("/api/iilp/v1/operations/metrics", headers=admin)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["federation"]["routes_with_unavailable_peers"] == 1
+    alert = next(item for item in data["alerts"] if item["code"] == "federation_route_peer_unavailable")
+    assert alert["severity"] == "critical" and alert["observed_count"] == 1
+    import alert_dispatcher
+    delivered = []
+    monkeypatch.setattr(alert_dispatcher, "send_notification",
+                        lambda channel, payload, event_key: delivered.append(payload))
+    transition = alert_dispatcher.synchronize_alerts(data["alerts"])
+    assert transition["fired"] == 1
+    assert alert_dispatcher.process_one() is True
+    assert delivered[0]["alert_code"] == "federation_route_peer_unavailable"
+    assert delivered[0]["severity"] == "critical"
+
+
+def test_federation_peer_liveness_tracks_authenticated_handshakes_and_staleness(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_ALERT_PEER_STALE_SECONDS", "60")
+    client = setup_client(tmp_path, monkeypatch)
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    for gateway_id in ("peer-live-east", "peer-stale-west", "peer-unknown-north"):
+        created = client.post("/api/iilp/v1/federation/peers", headers=admin,
+                              json={"gateway_id": gateway_id, "display_name": gateway_id})
+        assert created.status_code == 201, created.text
+        assert client.post(f"/api/iilp/v1/federation/peers/{gateway_id}/activate", headers=admin).status_code == 200
+        if gateway_id == "peer-live-east":
+            token = created.json()["api_token"]
+    assert signed_handshake(client, token, "peer-live-east").status_code == 200
+    old = (datetime.now(timezone.utc) - __import__("datetime").timedelta(minutes=5)).isoformat()
+    with gateway.connect_db() as conn:
+        conn.execute("UPDATE federation_peers SET last_seen_at=? WHERE gateway_id=?", (old, "peer-stale-west"))
+    metrics = client.get("/api/iilp/v1/operations/metrics", headers=admin)
+    assert metrics.status_code == 200, metrics.text
+    federation = metrics.json()["federation"]
+    assert federation["peer_liveness"] == {"healthy": 1, "stale": 1, "unknown": 1}
+    alert = next(item for item in metrics.json()["alerts"] if item["code"] == "federation_peer_stale")
+    assert alert["severity"] == "warning" and alert["observed_count"] == 1
+    with gateway.connect_db() as conn:
+        seen = conn.execute("SELECT last_seen_at FROM federation_peers WHERE gateway_id=?", ("peer-live-east",)).fetchone()
+    assert seen["last_seen_at"] is not None
+
+
+def test_federation_certificate_expiry_alert_uses_existing_notification_outbox(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_ALERT_WEBHOOK_URL", "https://sentinel-alerts.example.net/iilp")
+    monkeypatch.setenv("IILP_ALERT_ALLOWED_WEBHOOK_HOSTS", "sentinel-alerts.example.net")
+    client = setup_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway, "federation_certificate_status",
+                        lambda: {"status": "expired", "days_remaining": -1})
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    metrics = client.get("/api/iilp/v1/operations/metrics", headers=admin)
+    assert metrics.status_code == 200, metrics.text
+    cert = metrics.json()["federation"]["client_certificate"]
+    assert cert == {"status": "expired", "days_remaining": -1}
+    alert = next(item for item in metrics.json()["alerts"]
+                 if item["code"] == "federation_client_certificate_unhealthy")
+    assert alert["severity"] == "critical"
+    import alert_dispatcher
+    sent = []
+    monkeypatch.setattr(alert_dispatcher, "send_notification",
+                        lambda channel, payload, event_key: sent.append(payload))
+    assert alert_dispatcher.synchronize_alerts(metrics.json()["alerts"])["fired"] == 1
+    assert alert_dispatcher.process_one() is True
+    assert sent[0]["alert_code"] == "federation_client_certificate_unhealthy"
+
+
+def test_federation_certificate_status_reports_unconfigured_and_invalid(tmp_path, monkeypatch):
+    monkeypatch.delenv("IILP_FEDERATION_CLIENT_CERT_FILE", raising=False)
+    assert gateway.federation_certificate_status() == {"status": "not_configured", "days_remaining": None}
+    bad = tmp_path / "not-a-certificate.pem"
+    bad.write_text("not a PEM certificate")
+    monkeypatch.setenv("IILP_FEDERATION_CLIENT_CERT_FILE", str(bad))
+    assert gateway.federation_certificate_status() == {"status": "invalid", "days_remaining": None}
+
+[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]
