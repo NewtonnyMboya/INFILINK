@@ -60,7 +60,8 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
         });
         const data: unknown = await response.json();
         if (!response.ok || !data || typeof data !== "object") {
-          const detail = data && "error" in data && typeof data.error === "string" ? data.error : "IILP resolution is unavailable.";
+          const payload = data && typeof data === "object" ? data as Record<string, unknown> : {};
+          const detail = typeof payload.error === "string" ? payload.error : "IILP resolution is unavailable.";
           setMessage(detail);
           return;
         }
