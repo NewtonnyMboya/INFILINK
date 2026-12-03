@@ -14,6 +14,8 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
   const [address, setAddress] = useState("");
   const [message, setMessage] = useState("Enter a website, search phrase or IILP address.");
   const [bookmarks, setBookmarks] = useState<string[]>([]);
+  const [pendingDestination, setPendingDestination] = useState<{ name: string; href: string; hostname: string } | null>(null);
+  const [resolving, setResolving] = useState(false);
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0];
   const parsed = useMemo(() => parseBrowserAddress(address), [address]);
 
@@ -35,8 +37,9 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
     setMessage(tab.address || "New tab ready.");
   }
 
-  function navigate(event: FormEvent<HTMLFormElement>) {
+  async function navigate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    setPendingDestination(null);
     const result = parseBrowserAddress(address);
     if (result.kind === "invalid") {
       setMessage(result.reason);
@@ -44,12 +47,55 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
     }
     if (result.kind === "iilp") {
       updateActive({ title: result.name, address: result.canonical });
-      setMessage(`${result.canonical} is syntactically valid. IILP name resolution is not connected yet; no destination has been contacted.`);
+      setResolving(true);
+      setMessage(`Resolving ${result.canonical} through the INFILINK gateway…`);
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        const response = await fetch(`/api/iilp/resolve/${encodeURIComponent(result.name)}`, {
+          method: "GET",
+          cache: "no-store",
+          signal: controller.signal,
+          headers: { Accept: "application/json" }
+        });
+        const data: unknown = await response.json();
+        if (!response.ok || !data || typeof data !== "object") {
+          const detail = data && "error" in data && typeof data.error === "string" ? data.error : "IILP resolution is unavailable.";
+          setMessage(detail);
+          return;
+        }
+        if (!("status" in data) || data.status !== "resolved" ||
+            !("canonical" in data) || data.canonical !== result.name ||
+            !("destination" in data) || typeof data.destination !== "string") {
+          setMessage("The IILP resolver returned an invalid or mismatched result.");
+          return;
+        }
+        const destination = new URL(data.destination);
+        if (destination.protocol !== "https:" || destination.username || destination.password ||
+            (destination.port && destination.port !== "443") || !destination.hostname) {
+          setMessage("The resolved destination failed browser security checks.");
+          return;
+        }
+        setPendingDestination({ name: result.canonical, href: destination.toString(), hostname: destination.hostname });
+        setMessage(`${result.canonical} resolved to ${destination.hostname}. Review the destination before opening it.`);
+      } catch {
+        setMessage("IILP resolution failed or timed out. No destination was opened.");
+      } finally {
+        window.clearTimeout(timeout);
+        setResolving(false);
+      }
       return;
     }
     updateActive({ title: new URL(result.href).hostname, address: result.href });
     setMessage(result.secure ? "Opening HTTPS destination in a new browser tab." : "Warning: this HTTP destination is not encrypted. Opening in a new browser tab.");
     window.open(result.href, "_blank", "noopener,noreferrer");
+  }
+
+  function confirmIilpNavigation() {
+    if (!pendingDestination) return;
+    window.open(pendingDestination.href, "_blank", "noopener,noreferrer");
+    setMessage(`Opened ${pendingDestination.hostname} in a separate browser tab.`);
+    setPendingDestination(null);
   }
 
   function bookmark() {
@@ -90,6 +136,12 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
             <p className="browser-description">Browse public websites or prepare an IILP address for resolution through the INFILINK network.</p>
             <form className="browser-search" onSubmit={navigate}><input value={address} onChange={(event) => setAddress(event.target.value)} placeholder="Search the web or enter iilp://infilink/name" aria-label="Search the web"/><button type="submit">Explore</button></form>
             <div className="browser-message" role="status">{message}</div>
+            {resolving && <p aria-live="polite">Checking the IILP registry…</p>}
+            {pendingDestination && <div className="browser-message" role="group" aria-label="IILP destination confirmation">
+              <strong>Destination:</strong> {pendingDestination.hostname}
+              <button type="button" onClick={confirmIilpNavigation}>Open resolved destination</button>
+              <button type="button" onClick={() => setPendingDestination(null)}>Cancel</button>
+            </div>}
             <div className="browser-shortcuts">
               <div><span className="shortcut-icon">↗</span><strong>Public web</strong><small>HTTP / HTTPS destinations open in a separate browser tab.</small></div>
               <div><span className="shortcut-icon">⌘</span><strong>IILP addresses</strong><small>Syntax validation is active; registry resolution is the next milestone.</small></div>
