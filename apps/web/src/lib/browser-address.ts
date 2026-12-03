@@ -8,7 +8,7 @@ const CONTROL_OR_SPACE = /[\u0000-\u0020\u007f]/;
 export function parseBrowserAddress(input: string): BrowserAddress {
   const value = input.trim();
   if (!value) return { kind: "invalid", reason: "Enter a web address or IILP name." };
-  if (CONTROL_OR_SPACE.test(value)) {
+  if (CONTROL_CHARACTERS.test(value)) {
     return { kind: "invalid", reason: "Addresses cannot contain spaces or control characters." };
   }
 
