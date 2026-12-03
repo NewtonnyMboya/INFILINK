@@ -82,3 +82,12 @@ Do not place the gateway administrator key, partner API token, database URL, or 
 ## Current implementation boundary
 
 The browser foundation currently validates IILP URI syntax only. This document defines the B2 implementation contract; it does not claim that a resolver, registry, DNS service, or production domain has been provisioned.
+
+
+## B3 same-origin browser integration
+
+The web application exposes `GET /api/iilp/resolve/:name` as a same-origin, read-only relay to the configured `IILP_GATEWAY_URL`. It is gated by the server-only `IILP_BROWSER_RESOLUTION_ENABLED` environment variable, which defaults to false. The route accepts only HTTPS gateway URLs on the default port, does not forward administrator credentials, disables caching, rejects redirects, applies a short timeout, and returns only the canonical name and destination.
+
+The browser client independently verifies that the returned canonical name matches the requested IILP name and that the destination is HTTPS, credential-free, and on the default port. It displays the destination hostname and waits for a separate user confirmation before opening it with `noopener,noreferrer`.
+
+This is still direct browser navigation to the destination hostname. Gateway-side DNS validation cannot eliminate client-side DNS rebinding or later DNS changes; a future controlled browser network layer or proxy with pinned-address enforcement is required before claiming that class of risk is fully mitigated. Do not enable either resolver flag until TLS, rate limiting, registry ownership, Sentinel audit, and end-to-end tests have been verified.
