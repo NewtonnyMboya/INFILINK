@@ -1115,3 +1115,63 @@ def test_admin_can_retry_only_failed_alert_notifications(tmp_path, monkeypatch):
             (job_id,),
         ).fetchone()
     assert (row["status"], row["attempt_count"], row["last_error"]) == ("pending", 0, None)
+
+
+def test_iilp_name_registry_admin_resolve_and_revoke(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_BROWSER_RESOLUTION_ENABLED", "true")
+    client = setup_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway, "validate_iilp_destination", lambda value: value)
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    created = client.post(
+        "/api/iilp/v1/names", headers=admin,
+        json={"name": "Portal-01", "destination_url": "https://portal.example.org/app"},
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["name"] == "portal-01"
+    assert "destination_url" not in created.json()
+
+    resolved = client.get("/api/iilp/v1/resolve/PORTAL-01")
+    assert resolved.status_code == 200
+    assert resolved.json()["destination"] == "https://portal.example.org/app"
+    assert resolved.json()["canonical"] == "portal-01"
+
+    unauthenticated = client.post(
+        "/api/iilp/v1/names", json={
+            "name": "other", "destination_url": "https://other.example.org"
+        }
+    )
+    assert unauthenticated.status_code == 401
+
+    revoked = client.post("/api/iilp/v1/names/portal-01/revoke", headers=admin)
+    assert revoked.status_code == 200
+    assert client.get("/api/iilp/v1/resolve/portal-01").status_code == 404
+
+
+def test_iilp_name_registry_expired_and_disabled(tmp_path, monkeypatch):
+    from datetime import timedelta
+    monkeypatch.setenv("IILP_BROWSER_RESOLUTION_ENABLED", "true")
+    client = setup_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway, "validate_iilp_destination", lambda value: value)
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    created = client.post(
+        "/api/iilp/v1/names", headers=admin,
+        json={"name": "expired-name", "destination_url": "https://expired.example.org",
+              "expires_at": expired},
+    )
+    assert created.status_code == 422
+    monkeypatch.setenv("IILP_BROWSER_RESOLUTION_ENABLED", "false")
+    assert client.get("/api/iilp/v1/resolve/expired-name").status_code == 503
+
+
+def test_iilp_destination_policy_rejects_unsafe_urls(tmp_path, monkeypatch):
+    setup_client(tmp_path, monkeypatch)
+    for value in (
+        "http://portal.example.org",
+        "https://user:pass@portal.example.org",
+        "https://portal.example.org:8443",
+        "https://127.0.0.1",
+        "https://portal.example.org/#fragment",
+    ):
+        with pytest.raises(ValueError):
+            gateway.validate_iilp_destination(value)
