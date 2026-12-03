@@ -36,6 +36,7 @@ export async function GET(_request: Request, context: RouteContext) {
     gateway = new URL(configuredBase);
     if (
       gateway.protocol !== "https:" ||
+      (gateway.port && gateway.port !== "443") ||
       gateway.username ||
       gateway.password ||
       gateway.search ||
