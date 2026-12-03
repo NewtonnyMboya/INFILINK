@@ -1,0 +1,40 @@
+plugins {
+    id "com.android.application"
+}
+def configuredOrigin = providers.gradleProperty("infilinkBaseUrl")
+    .orElse(providers.environmentVariable("INFILINK_BASE_URL"))
+    .orElse("")
+    .get()
+def configuredAuthOrigin = providers.gradleProperty("infilinkAuthOrigin")
+    .orElse(providers.environmentVariable("INFILINK_AUTH_ORIGIN"))
+    .orElse("")
+    .get()
+def validateOrigin = { value, label ->
+    if (!value) return
+    def parsed = new URI(value)
+    if (parsed.scheme != "https" || !parsed.host || parsed.userInfo != null ||
+        (parsed.port != -1 && parsed.port != 443) ||
+        (parsed.path && parsed.path != "/") || parsed.query != null || parsed.fragment != null) {
+        throw new GradleException(label + " must be a clean HTTPS origin (default port only).")
+    }
+}
+validateOrigin(configuredOrigin, "INFILINK_BASE_URL")
+validateOrigin(configuredAuthOrigin, "INFILINK_AUTH_ORIGIN")
+android {
+    namespace "com.infilink.browser"
+    compileSdk 35
+    defaultConfig {
+        applicationId "com.infilink.browser"
+        minSdk 28
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+        buildConfigField "String", "INFILINK_BASE_URL", groovy.json.JsonOutput.toJson(configuredOrigin)
+        buildConfigField "String", "INFILINK_AUTH_ORIGIN", groovy.json.JsonOutput.toJson(configuredAuthOrigin)
+    }
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
