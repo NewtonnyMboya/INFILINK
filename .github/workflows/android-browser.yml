@@ -41,6 +41,7 @@ jobs:
           export ANDROID_HOME
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -mindepth 3 -maxdepth 3 -type f -name sdkmanager | sort -V | tail -1)"
           test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Build debug APK with non-production placeholder origins
