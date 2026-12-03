@@ -48,7 +48,7 @@ jobs:
           pip install -r requirements.txt pytest httpx
       - name: Run PostgreSQL integration tests
         working-directory: services/iilp-gateway
-        run: pytest -q tests/test_postgres_integration.py
+        run: PYTHONPATH=. pytest -q tests/test_postgres_integration.py
       - name: Run complete gateway test suite
         working-directory: services/iilp-gateway
-        run: pytest -q
+        run: PYTHONPATH=. pytest -q
