@@ -1,6 +1,7 @@
 "use client";
 
-import { FormEvent, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import type { FormEvent } from "react";
 import { parseBrowserAddress } from "@/lib/browser-address";
 
 type Tab = { id: number; title: string; address: string };
@@ -68,8 +69,11 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
       </header>
       <section className="browser-panel" aria-label="INFILINK browser workspace">
         <div className="browser-tabs">
-          {tabs.map((tab) => <button key={tab.id} className={tab.id === activeId ? "browser-tab selected" : "browser-tab"} onClick={() => selectTab(tab)}>{tab.title || "New tab"}{tabs.length > 1 && <span onClick={(event) => { event.stopPropagation(); const remaining = tabs.filter((item) => item.id !== tab.id); setTabs(remaining.length ? remaining : starterTabs); if (activeId === tab.id) { const next = remaining[0] ?? starterTabs[0]; setActiveId(next.id); setAddress(next.address); } }}> ×</span>}</button>)}
-          <button className="new-browser-tab" onClick={addTab} aria-label="New tab">＋</button>
+          {tabs.map((tab) => <div key={tab.id} className={tab.id === activeId ? "browser-tab selected" : "browser-tab"}>
+            <button type="button" className="browser-tab-select" onClick={() => selectTab(tab)}>{tab.title || "New tab"}</button>
+            {tabs.length > 1 && <button type="button" className="browser-tab-close" aria-label={`Close ${tab.title || "tab"}`} onClick={() => { const remaining = tabs.filter((item) => item.id !== tab.id); const next = remaining[0] ?? starterTabs[0]; setTabs(remaining.length ? remaining : starterTabs); if (activeId === tab.id) { setActiveId(next.id); setAddress(next.address); } }}>×</button>}
+          </div>)}
+          <button className="new-browser-tab" onClick={addTab} aria-label="New tab" type="button">＋</button>
         </div>
         <form className="browser-toolbar" onSubmit={navigate}>
           <button type="button" className="browser-control" aria-label="Back" onClick={() => setMessage("Back navigation is available in the destination browser tab.")}>‹</button>
