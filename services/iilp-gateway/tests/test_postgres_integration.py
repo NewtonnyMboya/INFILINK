@@ -36,6 +36,10 @@ def postgres_db(monkeypatch):
         yield partner_id
     finally:
         with database.connect_db("unused-postgres-path") as conn:
+            conn.execute("DELETE FROM delivery_jobs WHERE partner_id = ?", (partner_id,))
+            conn.execute("DELETE FROM messages WHERE partner_id = ?", (partner_id,))
+            conn.execute("DELETE FROM request_nonces WHERE partner_id = ?", (partner_id,))
+            conn.execute("DELETE FROM partner_usage WHERE partner_id = ?", (partner_id,))
             conn.execute("DELETE FROM partners WHERE partner_id = ?", (partner_id,))
 
 
@@ -134,7 +138,7 @@ def test_postgres_gateway_api_registration_signed_submission_and_isolation(postg
             raw = json.dumps(body, separators=(",", ":")).encode()
             timestamp = str(int(time.time()))
             nonce = nonce or secrets.token_urlsafe(18)
-            canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+            canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + raw
             signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
             return client.post(
                 "/api/iilp/v1/partner/messages",
@@ -242,7 +246,7 @@ def test_postgres_gateway_api_enforces_partner_daily_quota(postgres_db, monkeypa
             raw = json.dumps(body, separators=(",", ":")).encode()
             timestamp = str(int(time.time()))
             nonce = secrets.token_urlsafe(18)
-            canonical = timestamp.encode() + b"\\n" + nonce.encode() + b"\\n" + raw
+            canonical = timestamp.encode() + b"\n" + nonce.encode() + b"\n" + raw
             signature = hmac.new(token.encode(), canonical, hashlib.sha256).hexdigest()
             return client.post(
                 "/api/iilp/v1/partner/messages",
