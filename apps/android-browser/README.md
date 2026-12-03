@@ -1,6 +1,6 @@
 # INFILINK Browser — Android shell
 
-Native Android WebView host for the INFILINK browser workspace. Minimum Android version: Android 9 / API 28.
+Native Android WebView host for the INFILINK browser workspace. It opens the web application at `/browser`. Minimum Android version: Android 9 / API 28.
 
 ## Configure the trusted web origin
 
