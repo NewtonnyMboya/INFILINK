@@ -53,9 +53,5 @@ jobs:
             -PinfilinkBaseUrl=https://web-build-placeholder.invalid \
             -PinfilinkAuthOrigin=https://identity-build-placeholder.invalid
 
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: infilink-browser-android-debug
-          path: apps/android-browser/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+      - name: Verify APK output
+        run: test -s apps/android-browser/app/build/outputs/apk/debug/app-debug.apk
