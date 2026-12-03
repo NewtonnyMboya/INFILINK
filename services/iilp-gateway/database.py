@@ -234,12 +234,30 @@ def _migration_add_alert_notification_outbox(conn) -> None:
 
 # Ordered forward-only migrations. Never edit an already released migration;
 # add a new version for every subsequent schema change.
+def _migration_add_iilp_name_registry(conn) -> None:
+    """Create the canonical IILP browser-name registry."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS iilp_names (
+            name TEXT PRIMARY KEY,
+            destination_url TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('active','revoked')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            expires_at TEXT,
+            revoked_at TEXT,
+            owner_ref TEXT,
+            registry_version INTEGER NOT NULL DEFAULT 1 CHECK(registry_version > 0)
+        )"""
+    )
+
+
 MIGRATIONS = (
     (2, "delivery_job_explicit_lease", _migration_add_delivery_job_lease),
     (3, "delivery_job_claim_fencing", _migration_add_delivery_job_fencing),
     (4, "worker_heartbeat_registry", _migration_add_worker_heartbeats),
     (5, "partner_destination_authorization", _migration_add_partner_destination_policies),
     (6, "alert_notification_outbox", _migration_add_alert_notification_outbox),
+    (7, "iilp_browser_name_registry", _migration_add_iilp_name_registry),
 )
 
 
