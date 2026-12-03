@@ -268,7 +268,6 @@ def test_postgres_outbox_claims_are_unique_across_workers(postgres_db, monkeypat
     from datetime import datetime, timezone
     import delivery_worker
 
-    monkeypatch.setattr(delivery_worker, "IS_POSTGRES", True)
     now = datetime.now(timezone.utc).isoformat()
     expected = 24
     with database.connect_db("unused-postgres-path") as conn:
@@ -325,6 +324,13 @@ def test_postgres_schema_migration_baseline_is_recorded_once(postgres_db):
         row["version"] == 6 and row["name"] == "alert_notification_outbox"
         for row in rows
     )
+    assert any(
+        row["version"] == 7 and row["name"] == "iilp_browser_name_registry"
+        for row in rows
+    )
+    with database.connect_db("unused-postgres-path") as conn:
+        registry = conn.execute("SELECT to_regclass('iilp_names') AS name").fetchone()
+    assert registry["name"] == "iilp_names"
     with database.connect_db("unused-postgres-path") as conn:
         columns = {row["column_name"] for row in conn.execute(
             """SELECT column_name FROM information_schema.columns
@@ -353,7 +359,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db("unused-postgres-path") as conn:
             database.apply_migrations(
-                conn, ((7, "simulated_failure", broken_upgrade),)
+                conn, ((8, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db("unused-postgres-path") as conn:
@@ -364,7 +370,7 @@ def test_postgres_migration_failure_rolls_back_ddl(postgres_db):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()]
     assert table["name"] is None
-    assert versions == [1, 2, 3, 4, 5, 6]
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
 
 
 
