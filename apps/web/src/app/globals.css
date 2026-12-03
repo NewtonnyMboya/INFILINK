@@ -93,3 +93,7 @@ footer{display:flex;gap:18px;align-items:center;border-top:1px solid var(--line)
 .browser-bookmarks button{border:1px solid #e6edf5;border-radius:5px;background:#f8fafd;padding:5px 7px;color:#5574a5;font-size:9px}
 .browser-disclaimer{max-width:1180px;margin:13px auto;color:#98a4b3;font-size:9px;line-height:1.6}
 @media(max-width:760px){.browser-header{height:58px;padding:0 15px}.browser-panel{margin:15px 10px 0;border-radius:10px}.browser-tabs{padding:0 7px}.browser-toolbar{gap:4px;padding:10px 8px}.browser-control{width:27px;height:29px}.browser-address-wrap{gap:5px;padding:0 7px}.browser-address-wrap input{font-size:10px}.go-button{padding:9px 11px}.browser-content{min-height:490px;padding:43px 15px 35px}.browser-welcome h1{font-size:27px}.browser-description{font-size:11px}.browser-shortcuts{grid-template-columns:1fr;gap:8px;margin-top:23px}.browser-shortcuts>div{display:grid;grid-template-columns:27px 1fr;column-gap:9px;padding:10px}.shortcut-icon{grid-row:span 2;margin:0}.browser-shortcuts strong{align-self:end}.browser-footer{padding:0 10px;font-size:7px}.browser-disclaimer{margin:10px 14px}.browser-mode{font-size:7px}}
+
+.browser-tab{display:flex;align-items:center;padding:0 5px 0 10px}
+.browser-tab-select{border:0;background:transparent;color:inherit;font:inherit;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:145px}
+.browser-tab-close{border:0;background:transparent;color:#9aa7b7;font-size:15px;padding:0 3px 1px}
