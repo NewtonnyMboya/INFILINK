@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 import app as gateway
-from database import IS_POSTGRES
+import database
 
 MAX_ATTEMPTS = int(os.getenv("IILP_DELIVERY_MAX_ATTEMPTS", "8"))
 LEASE_SECONDS = max(3, int(os.getenv("IILP_DELIVERY_LEASE_SECONDS", "300")))
@@ -40,14 +40,14 @@ def claim_one():
     lease_expiry = stamp(current + timedelta(seconds=LEASE_SECONDS))
     lease_token = uuid.uuid4().hex
     with gateway.connect_db() as conn:
-        if not IS_POSTGRES:
+        if not database.IS_POSTGRES:
             conn.execute("BEGIN IMMEDIATE")
         query = """SELECT id, partner_id, message_id, attempt_count
                    FROM delivery_jobs
                    WHERE (status='pending' AND available_at<=?)
                       OR (status='processing' AND lease_expires_at<=?)
                    ORDER BY id LIMIT 1"""
-        if IS_POSTGRES:
+        if database.IS_POSTGRES:
             query += " FOR UPDATE SKIP LOCKED"
         row = conn.execute(query, (stamp(current), stamp(current))).fetchone()
         if row is None:
