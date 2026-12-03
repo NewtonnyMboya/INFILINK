@@ -145,7 +145,7 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
             </div>}
             <div className="browser-shortcuts">
               <div><span className="shortcut-icon">↗</span><strong>Public web</strong><small>HTTP / HTTPS destinations open in a separate browser tab.</small></div>
-              <div><span className="shortcut-icon">⌘</span><strong>IILP addresses</strong><small>Syntax validation is active; registry resolution is the next milestone.</small></div>
+              <div><span className="shortcut-icon">⌘</span><strong>IILP addresses</strong><small>Registry lookup is server-mediated and remains disabled until verification passes.</small></div>
               <div><span className="shortcut-icon">◇</span><strong>Private by design</strong><small>Gateway administrator credentials never enter browser code.</small></div>
             </div>
           </div>
@@ -153,7 +153,7 @@ export function BrowserWorkspace({ standalone = false }: { standalone?: boolean 
         <footer className="browser-footer"><span>INFILINK BROWSER · FOUNDATION BUILD</span><span>{bookmarks.length} session bookmark{bookmarks.length === 1 ? "" : "s"}</span><span>{parsed.kind === "invalid" ? "READY" : parsed.kind.toUpperCase()}</span></footer>
         {bookmarks.length > 0 && <div className="browser-bookmarks"><strong>Session bookmarks</strong>{bookmarks.map((item) => <button key={item} onClick={() => setAddress(item)}>{item}</button>)}</div>}
       </section>
-      <p className="browser-disclaimer">This foundation is a navigation interface, not a full embedded rendering engine. External sites open in a separate browser tab. IILP destinations remain unavailable until the protected resolver is implemented.</p>
+      <p className="browser-disclaimer">This foundation is a navigation interface, not a full embedded rendering engine. External sites open in a separate browser tab. IILP destinations remain unavailable until the protected resolver is enabled after verification.</p>
     </main>
   );
 }
