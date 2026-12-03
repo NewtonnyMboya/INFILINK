@@ -1,0 +1,55 @@
+name: INFILINK Android Browser
+
+on:
+  pull_request:
+    paths:
+      - "apps/android-browser/**"
+      - ".github/workflows/android-browser.yml"
+  push:
+    branches:
+      - "feat/infilink-android-browser-shell-v1"
+    paths:
+      - "apps/android-browser/**"
+      - ".github/workflows/android-browser.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  android-debug:
+    name: Android debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build debug APK with non-production placeholder origins
+        working-directory: apps/android-browser
+        run: |
+          gradle --no-daemon assembleDebug \
+            -PinfilinkBaseUrl=https://web-build-placeholder.invalid \
+            -PinfilinkAuthOrigin=https://identity-build-placeholder.invalid
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: infilink-browser-android-debug
+          path: apps/android-browser/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
