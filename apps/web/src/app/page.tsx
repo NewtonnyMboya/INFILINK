@@ -2,6 +2,7 @@ import { auth, signIn, signOut } from "@/auth";
 
 const navigation = [
   { label: "Overview", icon: "◫", active: true },
+  { label: "Browser", icon: "◎", href: "/browser" },
   { label: "Organizations", icon: "▦" },
   { label: "IILP partners", icon: "⇄" },
   { label: "Messages", icon: "▤" },
@@ -37,7 +38,7 @@ export default async function Home() {
         <div className="workspace-switch"><span className="workspace-avatar">I</span><span>My workspace<small>Setup required</small></span><span className="chevron">⌄</span></div>
         <nav aria-label="Main navigation">
           {navigation.map((item) => (
-            <a key={item.label} href={item.active ? "#overview" : "#modules"} className={item.active ? "nav-item active" : "nav-item"}>
+            <a key={item.label} href={item.href ?? (item.active ? "#overview" : "#modules")} className={item.active ? "nav-item active" : "nav-item"}>
               <span className="nav-icon">{item.icon}</span>{item.label}
               {item.label === "Sentinel security" && <span className="nav-tag">SECURE</span>}
             </a>
