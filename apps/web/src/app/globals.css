@@ -97,3 +97,5 @@ footer{display:flex;gap:18px;align-items:center;border-top:1px solid var(--line)
 .browser-tab{display:flex;align-items:center;padding:0 5px 0 10px}
 .browser-tab-select{border:0;background:transparent;color:inherit;font:inherit;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:145px}
 .browser-tab-close{border:0;background:transparent;color:#9aa7b7;font-size:15px;padding:0 3px 1px}
+
+@media(max-width:720px){.browser-nav-item{display:flex!important;justify-content:center;padding:11px 0;font-size:0}.browser-nav-item .nav-icon{font-size:18px}}
