@@ -3,7 +3,7 @@ export type BrowserAddress =
   | { kind: "iilp"; canonical: string; name: string }
   | { kind: "invalid"; reason: string };
 
-const CONTROL_OR_SPACE = /[\u0000-\u0020\u007f]/;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 
 export function parseBrowserAddress(input: string): BrowserAddress {
   const value = input.trim();
