@@ -26,7 +26,8 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import DATABASE_URL, INTEGRITY_ERRORS, IS_POSTGRES as DATABASE_IS_POSTGRES, connect_db as database_connect_db, increment_usage, init_db as database_init_db
+import database
+from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, increment_usage, init_db as database_init_db
 from sentinel_client import emit_sentinel_event
 
 APP_VERSION = "0.1.0"
@@ -658,11 +659,11 @@ async def submit_message(
             # Lock policy changes out until the authorization decision and enqueue
             # commit together. SQLite needs an immediate writer transaction;
             # PostgreSQL uses a row-level share lock.
-            if not DATABASE_IS_POSTGRES:
+            if not database.IS_POSTGRES:
                 conn.execute("BEGIN IMMEDIATE")
             policy_query = """SELECT allowed_message_types FROM partner_destinations
                               WHERE partner_id=? AND destination_key=? AND enabled=1"""
-            if DATABASE_IS_POSTGRES:
+            if database.IS_POSTGRES:
                 policy_query += " FOR SHARE"
             policy = conn.execute(
                 policy_query, (partner["partner_id"], body.destination)
