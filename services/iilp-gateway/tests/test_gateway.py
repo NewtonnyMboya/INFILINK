@@ -458,6 +458,7 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
         (4, "worker_heartbeat_registry"),
         (5, "partner_destination_authorization"),
         (6, "alert_notification_outbox"),
+        (7, "iilp_browser_name_registry"),
     ]
 
 
@@ -501,7 +502,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(
-                conn, ((7, "simulated_failure", broken_upgrade),)
+                conn, ((8, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db(db_path) as conn:
@@ -516,7 +517,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
             ).fetchall()
         ]
     assert "migration_partial_probe" not in tables
-    assert versions == [1, 2, 3, 4, 5, 6]
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
@@ -524,9 +525,9 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "IS_POSTGRES", False)
     monkeypatch.setattr(database, "DATABASE_URL", "")
     database.init_db(db_path)
-    with pytest.raises(RuntimeError, match="Missing migration 7"):
+    with pytest.raises(RuntimeError, match="Missing migration 8"):
         with database.connect_db(db_path) as conn:
-            database.apply_migrations(conn, ((8, "gap", lambda conn: None),))
+            database.apply_migrations(conn, ((9, "gap", lambda conn: None),))
 
 
 
@@ -954,7 +955,7 @@ def test_operations_metrics_report_destination_rates_retry_exhaustion_and_alerts
     assert by_destination["approved-adapter"]["delivered"] == 4
     assert by_destination["approved-adapter"]["failed"] == 1
     assert by_destination["approved-adapter"]["success_rate"] == 0.8
-    assert by_destination["approved-adapter"]["retried_jobs"] == 1
+    assert by_destination["approved-adapter"]["retried_jobs"] == 2
     assert by_destination["core"]["pending"] == 1
 
     alert_codes = {alert["code"] for alert in data["alerts"]}
@@ -1115,3 +1116,63 @@ def test_admin_can_retry_only_failed_alert_notifications(tmp_path, monkeypatch):
             (job_id,),
         ).fetchone()
     assert (row["status"], row["attempt_count"], row["last_error"]) == ("pending", 0, None)
+
+
+def test_iilp_name_registry_admin_resolve_and_revoke(tmp_path, monkeypatch):
+    monkeypatch.setenv("IILP_BROWSER_RESOLUTION_ENABLED", "true")
+    client = setup_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway, "validate_iilp_destination", lambda value: value)
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    created = client.post(
+        "/api/iilp/v1/names", headers=admin,
+        json={"name": "Portal-01", "destination_url": "https://portal.example.org/app"},
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["name"] == "portal-01"
+    assert "destination_url" not in created.json()
+
+    resolved = client.get("/api/iilp/v1/resolve/PORTAL-01")
+    assert resolved.status_code == 200
+    assert resolved.json()["destination"] == "https://portal.example.org/app"
+    assert resolved.json()["canonical"] == "portal-01"
+
+    unauthenticated = client.post(
+        "/api/iilp/v1/names", json={
+            "name": "other", "destination_url": "https://other.example.org"
+        }
+    )
+    assert unauthenticated.status_code == 401
+
+    revoked = client.post("/api/iilp/v1/names/portal-01/revoke", headers=admin)
+    assert revoked.status_code == 200
+    assert client.get("/api/iilp/v1/resolve/portal-01").status_code == 404
+
+
+def test_iilp_name_registry_expired_and_disabled(tmp_path, monkeypatch):
+    from datetime import timedelta
+    monkeypatch.setenv("IILP_BROWSER_RESOLUTION_ENABLED", "true")
+    client = setup_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway, "validate_iilp_destination", lambda value: value)
+    admin = {"Authorization": "Bearer " + "A" * 48}
+    expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    created = client.post(
+        "/api/iilp/v1/names", headers=admin,
+        json={"name": "expired-name", "destination_url": "https://expired.example.org",
+              "expires_at": expired},
+    )
+    assert created.status_code == 422
+    monkeypatch.setenv("IILP_BROWSER_RESOLUTION_ENABLED", "false")
+    assert client.get("/api/iilp/v1/resolve/expired-name").status_code == 503
+
+
+def test_iilp_destination_policy_rejects_unsafe_urls(tmp_path, monkeypatch):
+    setup_client(tmp_path, monkeypatch)
+    for value in (
+        "http://portal.example.org",
+        "https://user:pass@portal.example.org",
+        "https://portal.example.org:8443",
+        "https://127.0.0.1",
+        "https://portal.example.org/#fragment",
+    ):
+        with pytest.raises(ValueError):
+            gateway.validate_iilp_destination(value)

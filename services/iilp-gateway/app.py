@@ -17,13 +17,17 @@ import json
 import os
 import secrets
 import time
+import ipaddress
+import socket
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import DATABASE_URL, INTEGRITY_ERRORS, IS_POSTGRES as DATABASE_IS_POSTGRES, connect_db as database_connect_db, increment_usage, init_db as database_init_db
+import database
+from database import DATABASE_URL, INTEGRITY_ERRORS, connect_db as database_connect_db, increment_usage, init_db as database_init_db
 from sentinel_client import emit_sentinel_event
 
 APP_VERSION = "0.1.0"
@@ -160,6 +164,40 @@ class DestinationPolicyCreate(BaseModel):
         return values
 
 
+class IILPNameCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=63, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+    destination_url: str = Field(min_length=12, max_length=2048)
+    expires_at: datetime | None = None
+    owner_ref: str | None = Field(default=None, max_length=128)
+
+
+def validate_iilp_destination(destination_url: str) -> str:
+    """Accept only HTTPS FQDNs whose current DNS answers are globally routable."""
+    try:
+        parsed = urlsplit(destination_url)
+        if (parsed.scheme.lower() != "https" or not parsed.hostname or
+                parsed.username is not None or parsed.password is not None or
+                parsed.fragment or parsed.port not in (None, 443)):
+            raise ValueError("Destination must be a credential-free HTTPS URL on port 443.")
+        host = parsed.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+        if "." not in host or host in {"localhost", "metadata.google.internal"} or host.endswith(".local"):
+            raise ValueError("Destination hostname is not a public fully-qualified domain.")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("IP-literal destinations are not permitted.")
+        answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        addresses = {item[4][0].split("%", 1)[0] for item in answers}
+        if not addresses or any(not ipaddress.ip_address(value).is_global for value in addresses):
+            raise ValueError("Destination DNS must resolve only to globally routable addresses.")
+        return parsed.geturl()
+    except (UnicodeError, OSError, ValueError) as exc:
+        raise ValueError("Destination URL failed the IILP public HTTPS destination policy.") from exc
+
+
 class MessageEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     messageId: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
@@ -168,6 +206,102 @@ class MessageEnvelope(BaseModel):
     messageType: str = Field(min_length=1, max_length=128)
     timestamp: datetime
     payload: dict[str, Any]
+
+
+@app.post("/api/iilp/v1/names", status_code=201, dependencies=[Depends(require_admin)])
+def register_iilp_name(body: IILPNameCreate) -> dict[str, Any]:
+    name = body.name.lower()
+    if body.expires_at and body.expires_at.tzinfo is None:
+        raise HTTPException(status_code=422, detail="expires_at must include a timezone.")
+    if body.expires_at and body.expires_at <= utc_now():
+        raise HTTPException(status_code=422, detail="expires_at must be in the future.")
+    try:
+        destination = validate_iilp_destination(body.destination_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    now = iso_now()
+    expires_at = body.expires_at.astimezone(timezone.utc).isoformat() if body.expires_at else None
+    with connect_db() as conn:
+        conn.execute(
+            """INSERT INTO iilp_names
+               (name, destination_url, status, created_at, updated_at, expires_at,
+                revoked_at, owner_ref, registry_version)
+               VALUES (?, ?, 'active', ?, ?, ?, NULL, ?, 1)
+               ON CONFLICT(name) DO UPDATE SET
+                 destination_url=excluded.destination_url,
+                 status='active', updated_at=excluded.updated_at,
+                 expires_at=excluded.expires_at, revoked_at=NULL,
+                 owner_ref=excluded.owner_ref,
+                 registry_version=iilp_names.registry_version+1""",
+            (name, destination, now, now, expires_at, body.owner_ref),
+        )
+        row = conn.execute(
+            "SELECT name, status, created_at, updated_at, expires_at, registry_version FROM iilp_names WHERE name=?",
+            (name,),
+        ).fetchone()
+    audit_event(None, "iilp.name.registered", "success", f"Registry entry updated: {name}")
+    return dict(row)
+
+
+@app.get("/api/iilp/v1/names", dependencies=[Depends(require_admin)])
+def list_iilp_names(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, list[dict[str, Any]]]:
+    with connect_db() as conn:
+        rows = conn.execute(
+            """SELECT name, status, created_at, updated_at, expires_at, revoked_at,
+                      registry_version
+               FROM iilp_names ORDER BY name LIMIT ?""", (limit,)
+        ).fetchall()
+    return {"names": [dict(row) for row in rows]}
+
+
+@app.post("/api/iilp/v1/names/{name}/revoke", dependencies=[Depends(require_admin)])
+def revoke_iilp_name(name: str) -> dict[str, str]:
+    canonical = name.lower()
+    if not canonical or len(canonical) > 63:
+        raise HTTPException(status_code=404, detail="IILP name not found.")
+    now = iso_now()
+    with connect_db() as conn:
+        cursor = conn.execute(
+            """UPDATE iilp_names SET status='revoked', revoked_at=?, updated_at=?,
+                      registry_version=registry_version+1
+               WHERE name=? AND status='active'""", (now, now, canonical)
+        )
+    if cursor.rowcount != 1:
+        raise HTTPException(status_code=404, detail="IILP name not found.")
+    audit_event(None, "iilp.name.revoked", "success", f"Registry entry revoked: {canonical}")
+    return {"name": canonical, "status": "revoked"}
+
+
+@app.get("/api/iilp/v1/resolve/{name}")
+def resolve_iilp_name(name: str) -> dict[str, Any]:
+    """Public read-only resolution; never fetches or proxies the destination."""
+    if os.getenv("IILP_BROWSER_RESOLUTION_ENABLED", "false").lower() not in {"1", "true", "yes"}:
+        raise HTTPException(status_code=503, detail="IILP browser resolution is not enabled.")
+    canonical = name.lower()
+    if not canonical or len(canonical) > 63:
+        raise HTTPException(status_code=404, detail="IILP name not found.")
+    with connect_db() as conn:
+        row = conn.execute(
+            """SELECT name, destination_url, status, expires_at, registry_version
+               FROM iilp_names WHERE name=?""", (canonical,)
+        ).fetchone()
+    if row is None or row["status"] != "active":
+        raise HTTPException(status_code=404, detail="IILP name not found.")
+    if row["expires_at"]:
+        expiry = datetime.fromisoformat(row["expires_at"])
+        if expiry.tzinfo is None or expiry <= utc_now():
+            raise HTTPException(status_code=404, detail="IILP name not found.")
+    try:
+        destination = validate_iilp_destination(row["destination_url"])
+    except ValueError:
+        audit_event(None, "iilp.name.resolve", "destination_rejected", f"Unsafe destination for {canonical}")
+        raise HTTPException(status_code=404, detail="IILP name not found.")
+    audit_event(None, "iilp.name.resolve", "success", f"Resolved registry name: {canonical}")
+    return {
+        "status": "resolved", "canonical": canonical,
+        "destination": destination, "expires_at": row["expires_at"],
+        "registry_version": row["registry_version"],
+    }
 
 
 @app.get("/health")
@@ -525,11 +659,11 @@ async def submit_message(
             # Lock policy changes out until the authorization decision and enqueue
             # commit together. SQLite needs an immediate writer transaction;
             # PostgreSQL uses a row-level share lock.
-            if not DATABASE_IS_POSTGRES:
+            if not database.IS_POSTGRES:
                 conn.execute("BEGIN IMMEDIATE")
             policy_query = """SELECT allowed_message_types FROM partner_destinations
                               WHERE partner_id=? AND destination_key=? AND enabled=1"""
-            if DATABASE_IS_POSTGRES:
+            if database.IS_POSTGRES:
                 policy_query += " FOR SHARE"
             policy = conn.execute(
                 policy_query, (partner["partner_id"], body.destination)
