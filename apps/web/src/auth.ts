@@ -13,9 +13,20 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     strategy: "jwt"
   },
   callbacks: {
+    async jwt({ token, profile }) {
+      // Keycloak must expose realm_access.roles in the OIDC UserInfo profile.
+      const claims = profile as { realm_access?: { roles?: unknown } } | undefined;
+      const roles = claims?.realm_access?.roles;
+      if (Array.isArray(roles)) {
+        token.realmRoles = roles.filter((role): role is string => typeof role === "string");
+      }
+      return token;
+    },
     async session({ session, token }) {
       if (session.user) {
         session.user.id = token.sub ?? "";
+        (session.user as typeof session.user & { roles?: string[] }).roles =
+          Array.isArray(token.realmRoles) ? token.realmRoles.filter((role): role is string => typeof role === "string") : [];
       }
       return session;
     }
