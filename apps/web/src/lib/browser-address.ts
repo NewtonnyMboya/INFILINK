@@ -9,7 +9,7 @@ export function parseBrowserAddress(input: string): BrowserAddress {
   const value = input.trim();
   if (!value) return { kind: "invalid", reason: "Enter a web address or IILP name." };
   if (CONTROL_CHARACTERS.test(value)) {
-    return { kind: "invalid", reason: "Addresses cannot contain spaces or control characters." };
+    return { kind: "invalid", reason: "Addresses cannot contain control characters." };
   }
 
   if (/^iilp:\/\//i.test(value)) {
