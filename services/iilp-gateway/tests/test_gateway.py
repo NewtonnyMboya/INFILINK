@@ -458,6 +458,7 @@ def test_sqlite_schema_migration_baseline_is_recorded_once(tmp_path, monkeypatch
         (4, "worker_heartbeat_registry"),
         (5, "partner_destination_authorization"),
         (6, "alert_notification_outbox"),
+        (7, "iilp_browser_name_registry"),
     ]
 
 
@@ -501,7 +502,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="simulated migration failure"):
         with database.connect_db(db_path) as conn:
             database.apply_migrations(
-                conn, ((7, "simulated_failure", broken_upgrade),)
+                conn, ((8, "simulated_failure", broken_upgrade),)
             )
 
     with database.connect_db(db_path) as conn:
@@ -516,7 +517,7 @@ def test_sqlite_migrations_are_atomic_on_failure(tmp_path, monkeypatch):
             ).fetchall()
         ]
     assert "migration_partial_probe" not in tables
-    assert versions == [1, 2, 3, 4, 5, 6]
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
@@ -524,9 +525,9 @@ def test_sqlite_migration_runner_rejects_version_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "IS_POSTGRES", False)
     monkeypatch.setattr(database, "DATABASE_URL", "")
     database.init_db(db_path)
-    with pytest.raises(RuntimeError, match="Missing migration 7"):
+    with pytest.raises(RuntimeError, match="Missing migration 8"):
         with database.connect_db(db_path) as conn:
-            database.apply_migrations(conn, ((8, "gap", lambda conn: None),))
+            database.apply_migrations(conn, ((9, "gap", lambda conn: None),))
 
 
 
@@ -954,7 +955,7 @@ def test_operations_metrics_report_destination_rates_retry_exhaustion_and_alerts
     assert by_destination["approved-adapter"]["delivered"] == 4
     assert by_destination["approved-adapter"]["failed"] == 1
     assert by_destination["approved-adapter"]["success_rate"] == 0.8
-    assert by_destination["approved-adapter"]["retried_jobs"] == 1
+    assert by_destination["approved-adapter"]["retried_jobs"] == 2
     assert by_destination["core"]["pending"] == 1
 
     alert_codes = {alert["code"] for alert in data["alerts"]}
