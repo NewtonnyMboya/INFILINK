@@ -63,7 +63,7 @@ public final class MainActivity extends Activity {
                 handler.cancel();
             }
         });
-        webView.loadUrl(trustedOrigin.toString());
+        webView.loadUrl(trustedOrigin.buildUpon().appendPath("browser").build().toString());
     }
 
     private boolean configureOrigin() {
