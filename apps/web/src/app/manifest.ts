@@ -9,6 +9,6 @@ export default function manifest(): MetadataRoute.Manifest {
     display: "standalone",
     background_color: "#f7f9fc",
     theme_color: "#14233b",
-    icons: []
+    icons: [{ src: "/infilink-browser-icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" }]
   };
 }
