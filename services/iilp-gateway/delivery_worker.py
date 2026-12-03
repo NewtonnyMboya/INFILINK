@@ -19,6 +19,9 @@ from typing import Callable
 import app as gateway
 import database
 
+# Compatibility mirror for tests and diagnostics; runtime decisions read database.IS_POSTGRES.
+IS_POSTGRES = database.IS_POSTGRES
+
 MAX_ATTEMPTS = int(os.getenv("IILP_DELIVERY_MAX_ATTEMPTS", "8"))
 LEASE_SECONDS = max(3, int(os.getenv("IILP_DELIVERY_LEASE_SECONDS", "300")))
 HEARTBEAT_SECONDS = max(1, LEASE_SECONDS / 3)
