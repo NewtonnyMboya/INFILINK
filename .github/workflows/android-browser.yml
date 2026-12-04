@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - "feat/infilink-android-browser-shell-v1"
+      - "feat/infilink-browser-navigation-chrome-v1"
     paths:
       - "apps/android-browser/**"
       - ".github/workflows/android-browser.yml"
