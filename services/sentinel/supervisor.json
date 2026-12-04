@@ -2,10 +2,8 @@
   "check_interval_seconds": 30,
   "incident_file": "/root/INFILINK-production/var/sentinel-incidents.jsonl",
   "services": [
-    {"name":"api","health_url":"http://127.0.0.1:8000/health","timeout_seconds":3,"restart_command":[],"max_restarts":0},
-    {"name":"iilp-gateway","health_url":"http://127.0.0.1:8100/health","timeout_seconds":3,"restart_command":[],"max_restarts":0},
-    {"name":"sentinel-http","health_url":"http://127.0.0.1:8200/health","timeout_seconds":3,"restart_command":[],"max_restarts":0}
+    {"name": "web-control-plane", "health_url": "http://127.0.0.1:3000/api/health", "timeout_seconds": 5, "restart_command": [], "max_restarts": 0},
+    {"name": "iilp-gateway", "health_url": "http://127.0.0.1:8100/health", "timeout_seconds": 3, "restart_command": [], "max_restarts": 0},
+    {"name": "sentinel-http", "health_url": "http://127.0.0.1:8200/health", "timeout_seconds": 3, "restart_command": [], "max_restarts": 0}
   ]
 }
-
-[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

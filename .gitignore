@@ -33,3 +33,13 @@ runtime/
 *.swp
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Local INFILINK runtime secrets and generated state
+.infilink_db_password
+**/tsconfig.tsbuildinfo
+logs/
+var/
+services/sentinel/var/
+
+# Gradle local caches
+.gradle/

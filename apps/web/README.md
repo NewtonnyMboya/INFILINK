@@ -39,6 +39,12 @@ Keep `IILP_ADMIN_KEY` in the runtime secret manager only. Never commit it, expos
 
 `GET /api/health` returns web status and checks the configured IILP gateway's public health route. It reports identity configuration presence without disclosing issuer secrets or tokens. A gateway timeout or non-success response produces HTTP 503 and a degraded status.
 
+## Organization persistence
+
+Organization data is stored in the existing PostgreSQL `infilink` database under the isolated `org` schema. Migration `migrations/001_organizations.sql` creates organizations, memberships, invitations and organization audit events. It is safe to reapply and does not modify the existing `public` identity/audit tables. `src/lib/db.ts` exposes a server-only PostgreSQL pool and transaction helper; database credentials are never sent to browser code.
+
+The local Android/Termux launcher injects `DATABASE_URL` for the dedicated `infilink_web` role. Local development currently permits that role through PostgreSQL `127.0.0.1` only; this trust-based loopback rule is not suitable for a shared host or production. Production must use SCRAM-SHA-256 or certificate authentication, a private network, managed secrets, and tenant authorization in every server-side query. Do not expose `DATABASE_URL` through a `NEXT_PUBLIC_*` variable.
+
 ## Architecture
 
 - Next.js App Router and TypeScript.
@@ -51,26 +57,25 @@ The first administrator-only IILP BFF routes are implemented at `/api/admin/iilp
 
 ## Keycloak sign-in
 
-The web app uses Auth.js (NextAuth v5) with the existing Keycloak realm `infilink` and client `infilink-web`.
+The web app uses Auth.js (NextAuth v5) with the existing Keycloak realm `infilink` and public client `infilink-web`. The client uses Authorization Code flow with PKCE S256; Auth.js is configured with token endpoint authentication method `none`, so no client secret is sent or stored.
 
-Set these values in `.env.local` for local development or in the deployment secret manager:
+For same-device local development, set these values in `.env.local`:
 
-- `AUTH_SECRET`: generate a unique secret with `npm exec auth secret`.
-- `AUTH_KEYCLOAK_ID`: keep `infilink-web`; do not rename the existing client.
-- `AUTH_KEYCLOAK_SECRET`: the confidential client secret from Keycloak. Do not paste it into source control or chat.
-- `AUTH_KEYCLOAK_ISSUER`: the realm issuer URL, including `/realms/infilink`. The currently known tunnel URL may change if the Cloudflare quick tunnel is recreated.
-- `AUTH_TRUST_HOST=true`: only when deployed behind the trusted reverse proxy/tunnel.
+- `AUTH_SECRET`: a unique random Auth.js session-encryption secret; keep it private.
+- `AUTH_KEYCLOAK_ID=infilink-web`: preserve the existing client ID.
+- `AUTH_KEYCLOAK_ISSUER=http://127.0.0.1:8180/realms/infilink`: local-only issuer while Keycloak is listening on port 8180 on the same device.
+- `NEXT_PUBLIC_APP_URL=http://127.0.0.1:8080`: local nginx application origin.
+- `AUTH_TRUST_HOST=true`: only behind the trusted local nginx reverse proxy.
 
-Register this exact redirect URI on the existing `infilink-web` client in Keycloak:
+In the existing `infilink-web` client's valid redirect URIs, add:
 
 ```
-http://localhost:3000/api/auth/callback/keycloak
+http://127.0.0.1:8080/api/auth/callback/keycloak
 ```
 
-For the deployed app, also register its exact HTTPS callback URI:
-`https://YOUR-WEB-HOST/api/auth/callback/keycloak`.
+Add `http://127.0.0.1:8080` to Web Origins. Keep Standard Flow enabled, Implicit Flow disabled, and PKCE method set to `S256`. If using `localhost` rather than `127.0.0.1`, register the matching callback and origin separately.
 
-Do not alter the existing `infilink` realm or `infilink-adnin-api` client. The web app does not set production runtime secrets, modify Keycloak clients, or prove that live sign-in succeeds. The dashboard UI remains a scaffold; the server-side administrator BFF endpoints are implemented separately and require the role mapper described below.
+For remote or production access, replace the loopback issuer and app origin with stable HTTPS hostnames reachable by both the browser and the Auth.js server, then register the exact HTTPS callback URI. Do not use the local loopback issuer for remote clients. Do not alter the existing `infilink` realm or `infilink-adnin-api` client. The web app does not set production runtime secrets, modify Keycloak clients, or claim live sign-in until the callback has been tested.
 
 
 ## IILP administrator authorization

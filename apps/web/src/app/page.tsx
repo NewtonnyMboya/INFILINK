@@ -1,7 +1,11 @@
+import { redirect } from "next/navigation";
 import { auth, signIn, signOut } from "@/auth";
+import OrganizationOnboarding from "@/components/organization-onboarding";
+import OrganizationMembers from "@/components/organization-members";
 
 const navigation = [
   { label: "Overview", icon: "◫", active: true },
+  { label: "Browser", icon: "◎", href: "/browser" },
   { label: "Organizations", icon: "▦" },
   { label: "IILP partners", icon: "⇄" },
   { label: "Messages", icon: "▤" },
@@ -21,10 +25,10 @@ export default async function Home() {
   const authConfigured = Boolean(
     process.env.AUTH_SECRET &&
     process.env.AUTH_KEYCLOAK_ID &&
-    process.env.AUTH_KEYCLOAK_SECRET &&
-    process.env.AUTH_KEYCLOAK_ISSUER
+      process.env.AUTH_KEYCLOAK_ISSUER
   );
   const session = authConfigured ? await auth() : null;
+  if (authConfigured && !session) redirect("/login");
 
   return (
     <main className="app-shell">
@@ -37,7 +41,7 @@ export default async function Home() {
         <div className="workspace-switch"><span className="workspace-avatar">I</span><span>My workspace<small>Setup required</small></span><span className="chevron">⌄</span></div>
         <nav aria-label="Main navigation">
           {navigation.map((item) => (
-            <a key={item.label} href={item.active ? "#overview" : "#modules"} className={item.active ? "nav-item active" : "nav-item"}>
+            <a key={item.label} href={item.href ?? (item.active ? "#overview" : "#modules")} className={`${item.active ? "nav-item active" : "nav-item"} ${item.label === "Browser" ? "browser-nav-item" : ""}`}>
               <span className="nav-icon">{item.icon}</span>{item.label}
               {item.label === "Sentinel security" && <span className="nav-tag">SECURE</span>}
             </a>
@@ -58,8 +62,11 @@ export default async function Home() {
         <div className="content">
           <div className="welcome-row">
             <div><div className="eyebrow">YOUR CONTROL CENTER</div><h1>Good to see you.</h1><p className="subtitle">Your connected business infrastructure starts here.</p></div>
-            <button className="primary-button" disabled title="Organization onboarding will be enabled after tenant authorization is implemented">＋ Add organization</button>
+            <a className="primary-button" href="#organizations">＋ Add organization</a>
           </div>
+
+          <OrganizationOnboarding />
+          <OrganizationMembers />
 
           <div className="setup-banner">
             <div className="setup-symbol">✳</div>

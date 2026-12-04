@@ -1,13 +1,15 @@
-import { signIn } from "@/auth";
+import { auth, signIn } from "@/auth";
+import { redirect } from "next/navigation";
 
 const authConfigured = Boolean(
   process.env.AUTH_SECRET &&
   process.env.AUTH_KEYCLOAK_ID &&
-  process.env.AUTH_KEYCLOAK_SECRET &&
   process.env.AUTH_KEYCLOAK_ISSUER
 );
 
-export default function LoginPage() {
+export default async function LoginPage() {
+  const session = await auth();
+  if (session) redirect("/");
   return (
     <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 24, background: "#f7f9fc", fontFamily: "system-ui, sans-serif" }}>
       <section style={{ width: "100%", maxWidth: 420, padding: 32, border: "1px solid #e7edf4", borderRadius: 14, background: "#fff" }}>

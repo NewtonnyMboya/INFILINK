@@ -82,5 +82,3 @@ def main():
     supervisor.run()
 
 if __name__ == "__main__": main()
-
-[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]

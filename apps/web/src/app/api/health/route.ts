@@ -9,7 +9,8 @@ export async function GET() {
   let gateway: "not_configured" | "healthy" | "unavailable" = "not_configured";
   if (gatewayBase) {
     try {
-      const response = await fetch(`${gatewayBase}/health`, {
+      const healthUrl = new URL("/health", gatewayBase).toString();
+      const response = await fetch(healthUrl, {
         method: "GET",
         cache: "no-store",
         signal: AbortSignal.timeout(4000)

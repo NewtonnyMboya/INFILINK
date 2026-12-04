@@ -48,5 +48,3 @@ class SupervisorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-[executed on device: localhost (dfbff9dd-c15f-4bca-9fe4-128c289bd343)]
