@@ -2,6 +2,17 @@
 
 Native Android WebView host for the INFILINK browser workspace. It opens the web application at `/browser`. Minimum Android version: Android 9 / API 28.
 
+## Navigation controls
+
+The Android shell includes an address field, Go action, Back, Forward, and Reload controls. It restores the WebView navigation state across activity recreation when Android supplies a saved instance state.
+
+The address field is intentionally constrained by the current security model:
+- The configured INFILINK web and identity HTTPS origins may load inside the WebView.
+- Other eligible HTTPS destinations require explicit confirmation and open in the Android system browser.
+- HTTP, custom schemes, credential-bearing URLs, localhost, local-network and IP-literal destinations are rejected by the external-navigation policy.
+
+This is not yet a multi-tab browser. Tab management, downloads, bookmarks, history, profile isolation and IILP-native address resolution are separate milestones.
+
 ## Configure the trusted web origin
 
 Supply the verified HTTPS origins at build time:
