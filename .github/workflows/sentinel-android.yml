@@ -1,0 +1,38 @@
+name: Build Sentinel Supervisor APK
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "apps/android/sentinel-supervisor/**"
+      - ".github/workflows/sentinel-android.yml"
+permissions:
+  contents: read
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build debug APK
+        working-directory: apps/android/sentinel-supervisor
+        run: gradle --no-daemon assembleDebug
+      - name: Name deliverable
+        run: cp apps/android/sentinel-supervisor/app/build/outputs/apk/debug/app-debug.apk sentinel.apk
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-apk
+          path: sentinel.apk
+          if-no-files-found: error
+          retention-days: 14
