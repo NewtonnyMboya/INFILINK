@@ -5,9 +5,16 @@ The regular SQLite test suite skips this module's tests when it is unset.
 """
 from concurrent.futures import ThreadPoolExecutor
 import os
+import sys
 import uuid
 
 import pytest
+
+# Ensure the gateway package root is importable when pytest collects this file
+# directly from the tests/ directory in CI and local runs.
+GATEWAY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if GATEWAY_ROOT not in sys.path:
+    sys.path.insert(0, GATEWAY_ROOT)
 
 import database
 
