@@ -15,7 +15,7 @@ IILP is independently deployable and supports cloud SaaS, customer-managed/self-
 
 ## 2. Non-negotiable architecture decisions
 
-1. **Protocol identity:** IILP messages and endpoints retain the `iilp://` protocol identity. HTTPS and WSS are secure transport mechanisms; they do not rename or replace IILP.
+1. **Protocol identity and transport:** IILP 1.0 is the application-layer protocol exposed initially through HTTPS at `/api/iilp/v1`. The proposed `iilp://` logical service URI is a naming/addressing profile, not a native transport or currently registered IANA URI scheme. Do not claim native browser, DNS or operating-system routing. WSS requires a separately specified transport binding and conformance tests before it is treated as a supported IILP 1.0 transport.
 2. **Plane separation:** Separate the data plane (message ingress, validation, routing and delivery) from the control plane (organizations, partners, credentials, policies, plans and administration).
 3. **Independent deployment:** The protocol plane must run without a dependency on the INFILINK web dashboard or continuous connectivity to INFILINK Cloud.
 4. **Identity separation:** Human users, organizations, applications and machine partners are distinct principals.
