@@ -1,14 +1,14 @@
 # IILP Protocol Specification — Version 1 Baseline
 
 **Status:** Contract baseline for implementation and conformance review  
-**Protocol identifier:** `iilp://`  
+**Protocol identifier:** `IILP` application protocol; proposed logical URI scheme: `iilp://`  
 **Initial version:** IILP/1
 
 ## 1. Protocol identity and transport
 
-IILP is the application protocol. The canonical protocol identity remains `iilp://`. HTTPS and WSS are secure transport bindings used to carry IILP requests and messages. They are not substitutes for the IILP scheme or protocol identity.
+IILP 1.0 is an application-layer protocol. Its initial supported transport binding is HTTPS with TLS 1.2 or newer, using the `/api/iilp/v1` API namespace. The proposed `iilp://` URI is a logical service-addressing profile described separately; it is not a native transport, a registered IANA URI scheme, or evidence of browser/DNS/OS routing support. WSS is not declared a supported IILP 1.0 binding unless separately specified and tested.
 
-Implementations MUST NOT infer that any arbitrary HTTPS endpoint is an IILP endpoint without explicit IILP service discovery/configuration and protocol negotiation.
+An arbitrary HTTPS endpoint is not an IILP endpoint merely because it is reachable. Implementations must be configured with the IILP endpoint and supported version.
 
 ## 2. Design goals
 
@@ -21,7 +21,7 @@ Implementations MUST NOT infer that any arbitrary HTTPS endpoint is an IILP endp
 - Extensible message types and content formats.
 - Conformance tests shared by cloud and self-hosted implementations.
 
-## 3. Logical message envelope
+## 3. Target logical message model (not the current IILP 1.0 JSON wire schema)
 
 The logical envelope contains:
 
@@ -43,13 +43,13 @@ The logical envelope contains:
 
 The sender's source fields are assertions, not proof of identity. The gateway derives the effective source principal from verified credentials and rejects mismatches.
 
-The existing IILP/1 codec and its tested wire representation remain the implementation source of truth. This logical specification does not silently redefine binary framing, field tags, byte order or codec serialization. Any wire-level change requires a separately reviewed, versioned codec specification and golden test vectors.
+The current repository evidence describes JSON messages over HTTPS; no separate binary codec/framing implementation was identified in the inspected repository tree. Do not assume binary framing, field tags or byte order. If a separate codec exists elsewhere, it must be located and independently mapped before claiming conformance.
 
 ## 3A. Current repository contract and compatibility boundary
 
-The current gateway JSON API schema at `contracts/iilp-envelope.schema.json` requires `messageId`, `destination`, `messageType`, `timestamp` and `payload`; `source` is optional and explicitly informational. The gateway API and this JSON schema are an existing implementation contract and must not be silently broken by this target logical envelope.
+The current gateway JSON schema at `contracts/iilp-envelope.schema.json` requires `messageId`, `destination`, `messageType`, `timestamp` and `payload`; `source` is optional and informational. The inspected gateway implementation on `feat/iilp-global-resolver-v1` additionally accepts exactly one of `destination` or `logicalAddress`. This implementation/schema mismatch must be resolved before asserting strict schema conformance.
 
-The table above defines the target logical protocol model. It is not a declaration that every field is already implemented in the current gateway JSON schema or wire codec. Before implementation:
+The table above defines a future target logical model, not the current IILP 1.0 wire contract. Before implementation:
 - Preserve the existing JSON API behavior and existing codec golden vectors.
 - Map current camelCase fields to canonical protocol concepts in a documented binding/adapter.
 - Introduce correlation identifiers, schema identifiers, explicit content types and idempotency metadata only through reviewed, versioned schema evolution.
