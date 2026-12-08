@@ -45,6 +45,19 @@ The sender's source fields are assertions, not proof of identity. The gateway de
 
 The existing IILP/1 codec and its tested wire representation remain the implementation source of truth. This logical specification does not silently redefine binary framing, field tags, byte order or codec serialization. Any wire-level change requires a separately reviewed, versioned codec specification and golden test vectors.
 
+## 3A. Current repository contract and compatibility boundary
+
+The current gateway JSON API schema at `contracts/iilp-envelope.schema.json` requires `messageId`, `destination`, `messageType`, `timestamp` and `payload`; `source` is optional and explicitly informational. The gateway API and this JSON schema are an existing implementation contract and must not be silently broken by this target logical envelope.
+
+The table above defines the target logical protocol model. It is not a declaration that every field is already implemented in the current gateway JSON schema or wire codec. Before implementation:
+- Preserve the existing JSON API behavior and existing codec golden vectors.
+- Map current camelCase fields to canonical protocol concepts in a documented binding/adapter.
+- Introduce correlation identifiers, schema identifiers, explicit content types and idempotency metadata only through reviewed, versioned schema evolution.
+- Treat authenticated partner identity as authoritative; never promote the optional `source` field into a trusted identity claim.
+- Do not claim that the existing JSON API envelope by itself implements the full `iilp://` protocol framing.
+
+Any mismatch between the existing codec, gateway JSON schema and this logical model must be recorded in a compatibility matrix before code changes. The compatibility matrix must identify each field, wire representation, required/optional status, validation behavior and migration strategy.
+
 ## 4. Message processing contract
 
 1. Parse with strict frame boundaries and bounded lengths.
