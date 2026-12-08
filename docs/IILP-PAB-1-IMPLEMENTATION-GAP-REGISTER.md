@@ -33,9 +33,11 @@ Before release, run both SQLite and PostgreSQL suites against the exact release 
 ## 3. Gaps to resolve before declaring full IILP conformance
 
 ### G1 — Protocol identity and wire contract
-The current repository JSON schema at `contracts/iilp-envelope.schema.json` defines a gateway message object with `messageId`, `destination`, `messageType`, `timestamp` and `payload`; `source` is optional and informational. The schema does not itself express the full target logical envelope, protocol negotiation or an `iilp://` resolver/discovery contract.
+The current IILP 1.0 normative document on `feat/iilp-global-resolver-v1` defines JSON over HTTPS at `/api/iilp/v1`; it describes IILP as an application-layer protocol. The proposed `iilp://` URI is a logical addressing profile, not a native transport or currently registered IANA URI scheme. The inspected repository tree did not expose a separate binary codec/framing implementation.
 
-**Action:** Locate and review the existing IILP/1 codec and its golden vectors. Produce a field-by-field compatibility matrix between the codec, this JSON schema and the target logical model. Preserve `iilp://`; specify HTTPS/WSS only as transport bindings. Do not introduce breaking fields until compatibility and migration are agreed.
+The JSON Schema requires `destination` and rejects unknown properties. The gateway `MessageEnvelope` model on `feat/iilp-global-resolver-v1` accepts exactly one of `destination` or `logicalAddress`; tests exercise logicalAddress-only submission. The published schema and executable model therefore diverge.
+
+**Action:** Use `docs/IILP-M1-COMPATIBILITY-MATRIX.md` as the current evidence record. Decide how logicalAddress is versioned without silently breaking destination-only IILP 1.0 clients. Align normative spec, schema, Pydantic model, OpenAPI and tests. Do not claim WSS, binary framing or native `iilp://` routing until separately specified and tested.
 
 ### G2 — Organization-to-partner ownership
 The current gateway public API documentation is partner-centric. The target platform model requires every partner and application to be owned by an organization, with membership and authorization enforced server-side.
